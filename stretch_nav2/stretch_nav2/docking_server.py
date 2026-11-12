@@ -852,7 +852,7 @@ class DockingServer(Node):
             # Compute u and filter based on costmap
             errx, erry, errt = p_robot[0], p_robot[1], rot.as_euler('xyz')[2]
             autodock_target = (errx, erry, errt)
-            vx, vy, wz = self.servo.step(errx, erry, errt)
+            vx, vy, wz, *_ = self.servo.step(errx, erry, errt)
             cmd_desired = (vx, vy, wz)
             filtered = filter_clearance_velocity(vx, vy, wz, costmap.obstacle_xy, costmap.cliff_xy)
             cmd_filtered = (filtered.vx, filtered.vy, filtered.wz)
