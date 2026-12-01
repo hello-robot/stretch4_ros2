@@ -310,13 +310,7 @@ class LuxonisCameraNode(Node):
             return None
         
     def publish_loop(self):
-        """Main publishing loop running in separate thread.
-
-        The cameras are opened here, so this is where a camera that cannot be connected to fails.
-        A node that has stopped publishing is of no use to anyone, and a live one hides the failure
-        from launch, so any failure, or a stream that ends on its own, shuts the node down and
-        main() exits non-zero.
-        """
+        """Main Image topic publishing loop running in separate thread."""
         try:
             if self.is_gripper:
                 self.publish_gripper_frames()
