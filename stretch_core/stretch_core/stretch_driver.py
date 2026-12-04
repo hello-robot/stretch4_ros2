@@ -197,6 +197,9 @@ class StretchDriver(Stretch4ROSDriver):
         self._own_routine = None
         self._own_routine_returned = False
         self._outside_routine = None
+        # Set by stop_the_robot when it cancels a routine, so the routine's service call
+        # reports the cancel; cleared when one of the driver's own routines starts
+        self._routine_canceled = False
         self.robot.set_guarded_contact_sensitivity(self.get_parameter("sensitivity").value)
 
         self.start()
@@ -650,22 +653,32 @@ class StretchDriver(Stretch4ROSDriver):
         pass
   
 
-    def stop_the_robot_callback(self, request, response):
+    def stop_robot(self):
         with self.driver_mode_lock:
+            if self.robot_mode() in self.ROUTINE_MODES.values():
+                self._routine_canceled = True
+                self.robot.routines.cancel_routine(do_push=False)
             # Forget velocity commands, or push_robot_command re-sends them and the joints
             # move again
             for joint in self.velocity_commands:
                 self.velocity_commands[joint] = None
                 self._zeros_sent[joint] = self.ZERO_REPEATS
-            self.robot.omnibase.rotate_by(0.0)
-            for backend in self.joint_backends.values():
-                if self._is_end_of_arm(backend):
-                    self.robot.end_of_arm.move_by(backend, 0.0)
-                else:
-                    getattr(self.robot, backend).move_by(0.0)
-        response.success = True
-        response.message = "Stopped the robot."
-        return response
+            self._queue_stop_all_actuators()
+        self.logger.info("Received stop_the_robot service call, so commanded all actuators to stop.")
+        return True, "Stopped the robot."
+
+    def _queue_stop_all_actuators(self):
+        """Queue stop commands for the base and each homed joint; an unhomed joint can't
+        take a move_by. Caller holds driver_mode_lock."""
+        self.robot.omnibase.hard_stop()
+        for backend in self.joint_backends.values():
+            if self._is_end_of_arm(backend):
+                if self.robot.end_of_arm.is_homed(backend):
+                    self.robot.end_of_arm.hold_position(backend)
+            else:
+                subsystem = getattr(self.robot, backend)
+                if subsystem.is_homed():
+                    subsystem.move_by(0.0)
 
 
     def runstop_service_callback(self, request, response):
@@ -677,32 +690,50 @@ class StretchDriver(Stretch4ROSDriver):
     
     # Routines run with do_pull=False: the control loop keeps pulling status meanwhile.
     # A routine that times out keeps running on the robot; the call just reports failure.
+    # stop_the_robot cancels a running routine (see stop_robot); the call then
+    # reports the cancel.
     def home_robot(self):
-        finished, _rid = self._run_own_routine('routine_robot_home', lambda: self.robot.routines.routine_robot_home(
-            do_push=False, wait_on_completion=True, timeout=60, do_pull=False))
+        (finished, _rid), canceled = self._run_own_routine('routine_robot_home', lambda: self.robot.routines.routine_robot_home(
+            do_push=False, wait_on_completion=True, timeout=60, do_pull=False), self._queue_stop_all_actuators)
+        if canceled:
+            return False, 'Homing routine canceled.'
         return (True, 'Homed.') if finished else (False, 'Homing routine did not complete.')
 
     def stow_robot(self):
-        finished, _rid = self._run_own_routine('routine_robot_stow', lambda: self.robot.routines.routine_robot_stow(
-            do_push=False, wait_on_completion=True, timeout=30, do_pull=False))
+        (finished, _rid), canceled = self._run_own_routine('routine_robot_stow', lambda: self.robot.routines.routine_robot_stow(
+            do_push=False, wait_on_completion=True, timeout=30, do_pull=False), self._queue_stop_all_actuators)
+        if canceled:
+            return False, 'Stowing routine canceled.'
         return (True, 'Stowed.') if finished else (False, 'Stowing routine did not complete.')
 
     def seat_robot(self):
-        succeeded, _rid = self._run_own_routine('routine_blind_dock', lambda: self.robot.routines.routine_blind_dock(
-            do_push=False, wait_on_completion=True, do_pull=False))
+        # On a cancel, freewheel the base to clear the wheel commands left from the
+        # routine's teardown
+        (succeeded, _rid), canceled = self._run_own_routine('routine_blind_dock', lambda: self.robot.routines.routine_blind_dock(
+            do_push=False, wait_on_completion=True, do_pull=False), self.robot.omnibase.enable_freewheel_mode)
+        if canceled:
+            return False, 'Seating into dock canceled.'
         return (True, 'Seated into dock.') if succeeded else (False, 'Seating into dock failed.')
 
-    def _run_own_routine(self, routine, run):
+    def _run_own_routine(self, routine, run, on_cancel):
         """Call run(), which runs stretch_body routine `routine` for one of the driver's
         services, marking the routine as the driver's own so that get_mode doesn't also
-        follow it as one started elsewhere."""
+        follow it as one started elsewhere. Returns (run()'s result, whether stop_the_robot
+        canceled the routine). On a cancel, on_cancel() runs once run() returns: the robot
+        server drops actuator commands while a routine is active, so commands that stop the
+        robot have to be queued again after it ends."""
         with self.driver_mode_lock:
             self._own_routine, self._own_routine_returned = routine, False
+            self._routine_canceled = False
         try:
-            return run()
+            result = run()
         finally:
             with self.driver_mode_lock:
                 self._own_routine_returned = True
+                canceled = self._routine_canceled
+                if canceled:
+                    on_cancel()
+        return result, canceled
 
     def freewheel_base(self):
         with self.driver_mode_lock:

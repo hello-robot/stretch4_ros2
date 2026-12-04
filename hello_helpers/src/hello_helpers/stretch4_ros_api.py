@@ -35,7 +35,7 @@ from geometry_msgs.msg import Twist, TwistWithCovarianceStamped, TransformStampe
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult
 from sensor_msgs.msg import BatteryState, JointState, Joy
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 import builtin_interfaces
 
@@ -462,6 +462,8 @@ class Stretch4ROSDriver(Node, ABC):
 
         self.joint_state_diagnostics_pub= self.create_publisher(DiagnosticArray, 'joint_states_diagnostics', 1)
         self.unlatched_publishers.append((self.joint_state_diagnostics_pub, self.get_joint_state_diagnostics))
+
+        self.stop_event_pub = self.create_publisher(Empty, 'stop_the_robot_event', 10)
     
         # Saved Message States (for latched topics)
         self.last_published_value = {}
@@ -1264,9 +1266,14 @@ class Stretch4ROSDriver(Node, ABC):
         pub.publish(msg)
         self.last_published_value[key] = value
 
-    @abstractmethod
     def stop_the_robot_callback(self, request, response):
-        pass
+        """stop_the_robot: end any trajectory goals, have the driver stop the robot
+        (stop_robot), then publish stop_the_robot_event."""
+        for server in self.trajectory_servers:
+            server.stop_goal()
+        response.success, response.message = self.stop_robot()
+        self.stop_event_pub.publish(Empty())
+        return response
 
     def home_the_robot_callback(self, request, response):
         response.success, response.message = self._run_priority_routine(self.homing_mode, "home", self.home_robot)
@@ -1316,6 +1323,11 @@ class Stretch4ROSDriver(Node, ABC):
         else:
             self.logger.warn(f"{action}: {message}")
         return success, message
+
+    @abstractmethod
+    def stop_robot(self) -> tuple[bool, str]:
+        """Stop all the robot's joints and its base, and cancel any routine running."""
+        pass
 
     @abstractmethod
     def home_robot(self) -> tuple[bool, str]:
@@ -1585,6 +1597,19 @@ class StretchTrajectoryActionServer:
         """Whether a goal accepted after this one has replaced it."""
         return bytes(goal_handle.goal_id.uuid) != self._latest_goal_id
 
+    def stop_goal(self):
+        """End the running goal, and any waiting its turn, at its next interrupt check
+        (for stop_the_robot). A goal accepted afterwards runs as usual."""
+        self._latest_goal_id = None
+
+    def _ended_reason(self, goal_handle):
+        """Why the goal must end before it finishes (stopped, or superseded), or None."""
+        if self._latest_goal_id is None:
+            return "Stopped by stop_the_robot"
+        if self._is_superseded(goal_handle):
+            return "Superseded by a new goal"
+        return None
+
     def declare_params(self):
         def add_param(name,value):
             self.driver.declare_parameter(f"{self.param_prefix}.{name}", value)
@@ -1688,9 +1713,10 @@ class StretchTrajectoryActionServer:
             result.error_string = "Canceled"
             return result
 
-        if self._is_superseded(goal_handle):
+        ended_reason = self._ended_reason(goal_handle)
+        if ended_reason is not None:
             return self._abort(goal_handle, FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED,
-                               "Superseded by a new goal")
+                               ended_reason)
 
         # Check robot mode
         if self.driver.robot_mode() != self.driver.active_mode:
@@ -2297,10 +2323,11 @@ class StretchTrajectoryActionServer:
     def execute_callback(self, goal_handle):
         """Execute the trajectory, after the goal it supersedes (if any) has ended."""
         with self._execute_lock:
-            if self._is_superseded(goal_handle):
-                # Replaced by a newer goal while waiting its turn; don't move at all
+            ended_reason = self._ended_reason(goal_handle)
+            if ended_reason is not None:
+                # Stopped, or replaced by a newer goal, while waiting its turn; don't move at all
                 return self._abort(goal_handle, FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED,
-                                   "Superseded by a new goal")
+                                   ended_reason)
             return self._execute_goal(goal_handle)
 
     def _execute_goal(self, goal_handle):

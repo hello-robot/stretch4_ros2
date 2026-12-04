@@ -662,7 +662,7 @@ class StretchMujocoDriver(Stretch4ROSDriver):
             self.publish_camera_and_lidar(current_time=current_time)
 
         
-    def stop_the_robot_callback(self, request, response):
+    def stop_robot(self):
         with self.robot_stop_lock:
             # 1. Stop base velocity
             self.set_base_velocity(0.0, 0.0, 0.0)
@@ -725,16 +725,12 @@ class StretchMujocoDriver(Stretch4ROSDriver):
             self.logger.warning(
                 f"stop_the_robot failed to settle below velocity threshold {vel_threshold} within {timeout}s."
             )
-            response.success = False
-            response.message = f"Robot failed to settle below velocity threshold {vel_threshold} within {timeout}s."
+            return False, f"Robot failed to settle below velocity threshold {vel_threshold} within {timeout}s."
         else:
             self.logger.info(
                 "Received stop_the_robot service call: commanded and verified all actuators stopped and settled successfully."
             )
-            response.success = True
-            response.message = "Stopped the robot."
-        
-        return response
+            return True, "Stopped the robot."
 
     def runstop_service_callback(self, request, response):
         self.logger.info("Received runstop_the_robot service call.")

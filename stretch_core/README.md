@@ -130,9 +130,9 @@ All `std_srvs/Trigger`, except `runstop_the_robot` (`std_srvs/SetBool`). Each pu
 
 | Service | |
 |---|---|
-| `stop_the_robot` | Stop all joints and the base. |
-| `home_the_robot`, `stow_the_robot` | Run the homing (60 s timeout) or stowing (30 s) routine in the `homing` / `stowing` mode; fails if it doesn't complete. |
-| `seat_into_dock` | Seat the robot into the dock it is lined up with (`routine_blind_dock`, 60 s timeout) in the `seating` mode. Not supported in simulation yet. |
+| `stop_the_robot` | Stop all joints and the base, abort any `follow_joint_trajectory` goal, and cancel routines. Then publishes `stop_the_robot_event`. |
+| `home_the_robot`, `stow_the_robot` | Run the homing (60 s timeout) or stowing (30 s) routine in the `homing` / `stowing` mode; fails if it doesn't complete or `stop_the_robot` cancels it. |
+| `seat_into_dock` | Seat the robot into the dock it is lined up with (`routine_blind_dock`, 60 s timeout) in the `seating` mode; fails if `stop_the_robot` cancels it, leaving the base freewheeling. Not supported in simulation yet. |
 | `freewheel_the_robot` | Let the base's wheels turn freely. |
 | `runstop_the_robot` | Set or clear the runstop. |
 
@@ -261,25 +261,33 @@ For comprehensive API documentation, please refer to [Coming soon](#TODO).
 
 ## Testing
 
-Colcon is used to run the system/perf tests in the */test* folder. The command to run the entire suite of tests is:
+Tests are split into **unit tests** (`test/unit/`, mocked hardware, enabled by default) and **hardware-in-the-loop system/performance tests** (`test/system/`, `test/performance/`, opt-in via CMake flags).
+
+> **WARNING — Physical Robot Motion:** Hardware tests enabled by `-DRUN_HARDWARE_TESTS=ON` (`test_trajectory_server`, `test_sub_topics`, `test_benchmarks`, and `test_stress`) command real actuator motion on the physical robot (base, lift, arm, wrist, and gripper). Home the robot, clear the surrounding workspace, keep the runstop accessible, and supervise the robot before running them.
+
+Run unit tests (no hardware required):
 
 ```bash
-$ cd ~/ament_ws
-$ colcon test --packages-select stretch_core
+cd ~/ament_ws
+colcon test --packages-select stretch_core --event-handlers console_direct+
 ```
 
-You can run individual tests using the following command:
+Enable and run hardware-in-the-loop system tests:
 
 ```bash
-$ colcon test --packages-select stretch_core --pytest-args -k test_trajectory_server -s --event-handlers console_direct+
-
-Test suites:
-  - test_trajectory_server
-  - test_pub_topics
-  - test_sub_topics
-  - test_services
-  - test_parameters
+cd ~/ament_ws
+colcon build --symlink-install --packages-select stretch_core --cmake-args -DRUN_HARDWARE_TESTS=ON
+colcon test --packages-select stretch_core --ctest-args -R test_services --event-handlers console_direct+
 ```
+
+Available hardware test suites (`-DRUN_HARDWARE_TESTS=ON`):
+- `test_parameters` — dynamic parameter updates (`mode`, `action_timeout`)
+- `test_pub_topics` — driver state topic publishing (`/wheel_odom`, `/is_homed`, `/mode`, `/tf`)
+- `test_services` — non-motion service checks (`/stop_the_robot`, `/runstop_the_robot`, service availability)
+- `test_sub_topics` — `/cmd_vel` motion gating, `/battery`, `/diagnostics` *(moves base)*
+- `test_trajectory_server` — `FollowJointTrajectory` execution, preemption, and cancellation *(moves all joints and base)*
+- `test_benchmarks` — topic and action latency benchmarks *(moves lift)*
+- `test_stress` — long-running stress tests *(requires `-DRUN_STRESS_TESTS=ON`; moves lift)*
 
 ## Head lidar PTC check
 
