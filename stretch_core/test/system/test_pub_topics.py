@@ -27,11 +27,11 @@ def test_homed_published() -> None:
 
 @pytest.mark.launch(fixture=stretch_driver_ld)
 def test_mode_published() -> None:
-    """Verify mode messages are published with default navigation mode."""
+    """Verify mode messages are published with default active mode."""
     node = MockSubscriberNode()
     try:
         assert node.wait_for_message('mode', timeout=5.0, fresh=False), 'Did not receive mode msg!'
-        assert node.latest_msgs['mode'].data == 'navigation', 'Default mode not navigation'
+        assert node.latest_msgs['mode'].data == 'active', 'Default mode not active'
     finally:
         node.stop()
 

@@ -1,37 +1,27 @@
-from typing import Any
+import contextlib
 import unittest.mock as mock
+from collections.abc import Callable, Iterator
 
 from std_srvs.srv import Trigger
-
-from stretch_core.command_groups import (
-    ArmCommandGroup,
-    GripperCommandGroup,
-    LiftCommandGroup,
-    MobileBaseCommandGroup,
-    WristPitchCommandGroup,
-    WristRollCommandGroup,
-    WristYawCommandGroup,
-)
+from stretch4_body.core.robot_params import RobotParams
 from stretch_core.stretch_driver import StretchDriver
 
 
-def _make_mock_robot() -> mock.MagicMock:
+def _configure_mock_robot(mock_inst: mock.MagicMock) -> None:
     """
-    Create a mock RobotClient configured with minimal status and params for StretchDriver.
+    Give a mocked RobotClient the status and params StretchDriver reads at startup.
 
     Args:
-        None.
-
-    Returns:
-        A configured MagicMock standing in for stretch4_body.robot.robot_client.RobotClient.
+        mock_inst: The mocked stretch4_body.robot.robot_client.RobotClient instance.
     """
-    mock_inst = mock.MagicMock()
     mock_inst.startup.return_value = True
-    mock_inst.is_homed.return_value = True
-    mock_inst.lift.is_homed.return_value = True
-    mock_inst.arm.is_homed.return_value = True
-    mock_inst.end_of_arm.joints = ['wrist_yaw', 'wrist_pitch', 'wrist_roll']
-    mock_inst.end_of_arm.is_homed.return_value = True
+    # Per-joint fields the driver's diagnostics read.
+    joint_diagnostics = {
+        'at_limit': False,
+        'soft_motion_limits': [None, None],
+        'braking_distance': 0.0,
+        'in_collision_stop': False,
+    }
     mock_inst.status = {
         'server': {
             'lease_holder': 'ros2_driver',
@@ -39,15 +29,16 @@ def _make_mock_robot() -> mock.MagicMock:
             'lease_expiry': 0.0,
         },
         'omnibase': {'x': 0.0, 'y': 0.0, 'theta': 0.0, 'x_vel': 0.0, 'y_vel': 0.0, 'theta_vel': 0.0},
-        'lift': {'motor': {'pos_calibrated': 1, 'is_mg_moving': 0}, 'pos': 0.0, 'vel': 0.0, 'effort': 0.0},
-        'arm': {'motor': {'is_mg_moving': 0, 'effort_pct': 0.0}, 'pos': 0.0, 'vel': 0.0, 'effort': 0.0},
+        'lift': {'motor': {'pos_calibrated': 1, 'is_mg_moving': 0}, 'pos': 0.0, 'vel': 0.0, 'effort': 0.0,
+                 **joint_diagnostics},
+        'arm': {'motor': {'is_mg_moving': 0, 'effort_pct': 0.0}, 'pos': 0.0, 'vel': 0.0, 'effort': 0.0,
+                **joint_diagnostics},
         'power_periph': {
             'runstop_event': 0,
             'voltage': 26.0,
             'battery_current': 1.0,
             'temp': 30.0,
             'battery_soc': 100.0,
-            'charger_connected': True,
             'charger_is_charging': False,
             'adapter_voltage_present': True,
         },
@@ -56,231 +47,152 @@ def _make_mock_robot() -> mock.MagicMock:
             'wrist_pitch': {'pos': 0.0, 'vel': 0.0, 'effort': 0.0},
             'wrist_roll': {'pos': 0.0, 'vel': 0.0, 'effort': 0.0},
         },
-        'gripper': {'pos': 0.0, 'vel': 0.0, 'effort': 0.0},
     }
     mock_inst.routines.status = {'active_routine': 'routine_nop'}
     mock_inst.params = {'tool': 'tool_none'}
-    mock_inst.robot_params = {
-        'ros': {'joints': []},
-        'lift': {'motion': {'default': {'accel_m': 0.2, 'vel_m': 0.1}}},
-        'arm': {'motion': {'default': {'accel_m': 0.2, 'vel_m': 0.1}}},
-        'wrist_yaw': {'motion': {'default': {'accel': 1.0, 'vel': 1.0}}},
-        'wrist_pitch': {'motion': {'default': {'accel': 1.0, 'vel': 1.0}}},
-        'wrist_roll': {'motion': {'default': {'accel': 1.0, 'vel': 1.0}}},
-        'omnibase': {
-            'motion': {
-                'default': {
-                    'accel_xy_m': 0.5,
-                    'accel_w_r': 1.0,
-                    'vel_xy_m': 0.3,
-                    'vel_w_r': 0.5,
-                }
-            }
-        },
-    }
-    return mock_inst
+    # The driver reads joint limits, motion profiles and tool metadata from robot_params;
+    # those come from this robot's parameter files, which need no hardware.
+    mock_inst.robot_params = RobotParams.get_params()[1]
 
 
-def test_command_group_monitor_execution_time(benchmark: Any) -> None:
+@contextlib.contextmanager
+def _mock_driver(end_of_arm_joints: list[str] | None = None) -> Iterator[tuple[StretchDriver, mock.MagicMock]]:
     """
-    Benchmark command_groups monitor_execution and is_finished for the 100Hz loop.
+    Create a StretchDriver on a mocked RobotClient, and destroy it afterwards.
 
     Args:
-        benchmark: The pytest-benchmark fixture.
+        end_of_arm_joints: The end of arm's joints, which become command joints.
 
-    Returns:
-        None.
+    Yields:
+        The driver and the mocked RobotClient instance.
     """
-    groups = [
-        ArmCommandGroup(),
-        LiftCommandGroup(),
-        MobileBaseCommandGroup(),
-        WristYawCommandGroup(),
-        WristPitchCommandGroup(),
-        WristRollCommandGroup(),
-        GripperCommandGroup(),
-    ]
-
-    robot_status = {
-        'arm': {'pos': 0.1, 'motor': {'is_mg_moving': 0, 'in_guarded_event': False}},
-        'lift': {'pos': 0.2, 'motor': {'is_mg_moving': 0, 'in_guarded_event': False}},
-        'omnibase': {
-            'x': 0.0,
-            'wheel_0': {'is_mg_moving': 0},
-            'wheel_1': {'is_mg_moving': 0},
-            'wheel_2': {'is_mg_moving': 0},
-        },
-        'end_of_arm': {
-            'wrist_yaw': {'pos': 0.0},
-            'wrist_pitch': {'pos': 0.0},
-            'wrist_roll': {'pos': 0.0},
-        },
-        'gripper': {'pos': 0.0},
-    }
-
-    for g in groups:
-        g.active = True
-        if g.name == 'translate_mobile_base':
-            g.initx = 0.0
-        g.goal = {'position': 0.0}
-
-    def run_all_monitors() -> None:
-        """Execute monitor_execution and is_finished across all command groups."""
-        for g in groups:
-            g.monitor_execution(robot_status)
-            g.is_finished(robot_status)
-
-    benchmark(run_all_monitors)
+    with mock.patch('stretch4_body.robot.robot_client.RobotClient') as MockRobot:
+        mock_inst = MockRobot.return_value
+        _configure_mock_robot(mock_inst)
+        if end_of_arm_joints is not None:
+            mock_inst.end_of_arm.joints = end_of_arm_joints
+        driver = StretchDriver()
+        try:
+            yield driver, mock_inst
+        finally:
+            driver.destroy_node()
 
 
-def test_driver_control_loop_benchmark(benchmark: Any) -> None:
+def test_driver_control_loop_benchmark(benchmark) -> None:
     """
     Benchmark the python-side StretchDriver control loop iteration latency with mocked hardware.
 
     Args:
         benchmark: The pytest-benchmark fixture.
-
-    Returns:
-        None.
     """
-    with mock.patch('stretch4_body.robot.robot_client.RobotClient', return_value=_make_mock_robot()):
-        driver = StretchDriver()
-        try:
-            def single_loop_tick() -> None:
-                """Run one control_loop iteration."""
-                driver.control_loop()
+    with _mock_driver() as (driver, _robot):
+        def single_loop_tick() -> None:
+            driver.control_loop()
 
-            benchmark(single_loop_tick)
-        finally:
-            driver.destroy_node()
+        benchmark(single_loop_tick)
 
 
-def test_stop_the_robot_cancels_routine_and_stops_actuators() -> None:
+WRISTS = ['wrist_yaw', 'wrist_pitch', 'wrist_roll']
+
+
+def _stop(driver: StretchDriver) -> Trigger.Response:
+    """Call the stop_the_robot service's callback, as the service does."""
+    return driver.stop_the_robot_callback(Trigger.Request(), Trigger.Response())
+
+
+def _assert_stop_queued(robot: mock.MagicMock, times: int) -> None:
+    """Assert the base and every homed joint were commanded to stop `times` times."""
+    assert robot.omnibase.hard_stop.call_count == times
+    assert robot.lift.move_by.call_args_list == [mock.call(0.0)] * times
+    assert robot.arm.move_by.call_args_list == [mock.call(0.0)] * times
+    held = [c.args[0] for c in robot.end_of_arm.hold_position.call_args_list]
+    assert sorted(held) == sorted(WRISTS * times)
+
+
+def test_stop_the_robot_stops_actuators_trajectories_and_publishes_event() -> None:
+    """stop_the_robot stops homed actuators, ends trajectory goals and publishes stop_the_robot_event."""
+    with _mock_driver(WRISTS) as (driver, robot):
+        driver.stop_event_pub = mock.MagicMock()
+        driver.trajectory_server._latest_goal_id = b'goal'
+
+        response = _stop(driver)
+
+        assert response.success
+        _assert_stop_queued(robot, 1)
+        robot.routines.cancel_routine.assert_not_called()  # no routine running
+        assert driver.trajectory_server._latest_goal_id is None
+        driver.stop_event_pub.publish.assert_called_once()
+
+
+def _run_routine_stopped_midway(
+    driver: StretchDriver, routine: mock.MagicMock, service: Callable
+) -> Trigger.Response:
     """
-    Verify stop_the_robot_callback cancels active priority routines, stops all actuators,
-    clears the active trajectory goal UUID, and publishes stop_the_robot_event.
+    Call a routine's service with stop_the_robot called while the routine runs.
 
     Args:
-        None.
+        driver: The driver.
+        routine: The mocked stretch_body routine the service runs.
+        service: The service's callback.
 
     Returns:
-        None.
+        The service's response.
     """
-    mock_robot = _make_mock_robot()
-    with mock.patch('stretch4_body.robot.robot_client.RobotClient', return_value=mock_robot):
-        driver = StretchDriver()
-        try:
-            driver.driver_mode = 'stowing'
-            driver.joint_trajectory_action.latest_goal_uuid = b'1' * 16
-            driver.stop_event_pub = mock.MagicMock()
-
-            response = driver.stop_the_robot_callback(Trigger.Request(), Trigger.Response())
-
-            assert response.success is True
-            assert driver.joint_trajectory_action.latest_goal_uuid is None
-            assert driver._routine_canceled is True
-            mock_robot.routines.cancel_routine.assert_called_once_with(do_push=False)
-            mock_robot.omnibase.hard_stop.assert_called_once()
-            mock_robot.lift.move_by.assert_called_once_with(0.0)
-            mock_robot.arm.move_by.assert_called_once_with(0.0)
-            assert mock_robot.end_of_arm.hold_position.call_count == 3
-            driver.stop_event_pub.publish.assert_called_once()
-        finally:
-            driver.destroy_node()
+    def run_and_get_stopped(*args, **kwargs):
+        _stop(driver)
+        return False, 1
+    routine.side_effect = run_and_get_stopped
+    return service(Trigger.Request(), Trigger.Response())
 
 
 def test_stow_canceled_stops_actuators_and_restores_mode() -> None:
-    """
-    Verify stow_the_robot queues actuator stops, restores prior mode, and returns False on cancel.
+    """stop_the_robot during stowing cancels the routine, stops the robot again after it and reports the cancel."""
+    with _mock_driver(WRISTS) as (driver, robot):
+        response = _run_routine_stopped_midway(
+            driver, robot.routines.routine_robot_stow, driver.stow_the_robot_callback)
 
-    Args:
-        None.
-
-    Returns:
-        None.
-    """
-    mock_robot = _make_mock_robot()
-    with mock.patch('stretch4_body.robot.robot_client.RobotClient', return_value=mock_robot):
-        driver = StretchDriver()
-        try:
-            def fake_stow(**_kwargs: Any) -> tuple[bool, int]:
-                """Simulate an external stop_the_robot canceling the routine mid-flight."""
-                driver._routine_canceled = True
-                return False, 1
-
-            mock_robot.routines.routine_robot_stow.side_effect = fake_stow
-
-            succeeded, msg = driver.stow_the_robot()
-
-            assert succeeded is False
-            assert 'canceled' in msg.lower()
-            assert driver.driver_mode == 'navigation'
-            mock_robot.omnibase.hard_stop.assert_called_once()
-            mock_robot.arm.move_by.assert_called_once_with(0.0)
-            mock_robot.lift.move_by.assert_called_once_with(0.0)
-        finally:
-            driver.destroy_node()
+        robot.routines.cancel_routine.assert_called_once_with(do_push=False)
+        assert not response.success
+        assert response.message == 'Stowing routine canceled.'
+        # Once by stop_the_robot, then again after the routine ends
+        _assert_stop_queued(robot, 2)
+        assert driver.robot_mode() == 'active'
 
 
 def test_home_canceled_stops_actuators_and_restores_mode() -> None:
-    """
-    Verify home_the_robot queues actuator stops, restores prior mode, and returns False on cancel.
+    """stop_the_robot during homing cancels the routine, stops the robot again after it and reports the cancel."""
+    with _mock_driver(WRISTS) as (driver, robot):
+        response = _run_routine_stopped_midway(
+            driver, robot.routines.routine_robot_home, driver.home_the_robot_callback)
 
-    Args:
-        None.
-
-    Returns:
-        None.
-    """
-    mock_robot = _make_mock_robot()
-    with mock.patch('stretch4_body.robot.robot_client.RobotClient', return_value=mock_robot):
-        driver = StretchDriver()
-        try:
-            def fake_home(**_kwargs: Any) -> tuple[bool, int]:
-                """Simulate an external stop_the_robot canceling homing mid-flight."""
-                driver._routine_canceled = True
-                return False, 1
-
-            mock_robot.routines.routine_robot_home.side_effect = fake_home
-
-            succeeded, msg = driver.home_the_robot()
-
-            assert succeeded is False
-            assert 'canceled' in msg.lower()
-            assert driver.driver_mode == 'navigation'
-            mock_robot.omnibase.hard_stop.assert_called_once()
-            mock_robot.arm.move_by.assert_called_once_with(0.0)
-            mock_robot.lift.move_by.assert_called_once_with(0.0)
-        finally:
-            driver.destroy_node()
+        robot.routines.cancel_routine.assert_called_once_with(do_push=False)
+        assert not response.success
+        assert response.message == 'Homing routine canceled.'
+        _assert_stop_queued(robot, 2)
+        assert driver.robot_mode() == 'active'
 
 
 def test_seat_into_dock_canceled_freewheels_and_restores_mode() -> None:
-    """
-    Verify seat_into_dock freewheels the base, restores prior mode, and returns False on cancel.
+    """stop_the_robot during seating cancels the routine, freewheels the base after it and reports the cancel."""
+    with _mock_driver(WRISTS) as (driver, robot):
+        response = _run_routine_stopped_midway(
+            driver, robot.routines.routine_blind_dock, driver.seat_into_dock_callback)
 
-    Args:
-        None.
+        robot.routines.cancel_routine.assert_called_once_with(do_push=False)
+        assert not response.success
+        assert response.message == 'Seating into dock canceled.'
+        robot.omnibase.enable_freewheel_mode.assert_called_once()
+        assert driver.robot_mode() == 'active'
 
-    Returns:
-        None.
-    """
-    mock_robot = _make_mock_robot()
-    with mock.patch('stretch4_body.robot.robot_client.RobotClient', return_value=mock_robot):
-        driver = StretchDriver()
-        try:
-            def fake_blind_dock(**_kwargs: Any) -> tuple[bool, int]:
-                """Simulate blind docking interrupted by stop_the_robot."""
-                driver._routine_canceled = True
-                return True, 1
 
-            mock_robot.routines.routine_blind_dock.side_effect = fake_blind_dock
+def test_cancel_does_not_carry_over_to_next_routine() -> None:
+    """A routine after a canceled one runs normally and reports success."""
+    with _mock_driver(WRISTS) as (driver, robot):
+        _run_routine_stopped_midway(driver, robot.routines.routine_robot_stow, driver.stow_the_robot_callback)
 
-            succeeded, msg = driver.seat_into_dock()
+        robot.routines.routine_robot_stow.side_effect = None
+        robot.routines.routine_robot_stow.return_value = (True, 2)
+        response = driver.stow_the_robot_callback(Trigger.Request(), Trigger.Response())
 
-            assert succeeded is False
-            assert msg == 'Failure'
-            assert driver.driver_mode == 'navigation'
-            mock_robot.omnibase.enable_freewheel_mode.assert_called_once()
-        finally:
-            driver.destroy_node()
+        assert response.success
+        assert response.message == 'Stowed.'

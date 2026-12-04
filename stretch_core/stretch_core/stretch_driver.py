@@ -1,57 +1,210 @@
-
-
-import copy
-import math
-import sys
-import time
-from functools import partial
+#! /usr/bin/env python3
 from threading import Lock
-from typing import Any
+import copy
+import time
+from math import copysign
+import pprint
+import sys
 
-import hello_helpers.joy_conversion as jc
-import rclpy
 import stretch4_body.robot.robot_client as rc
-import tf2_ros
-from control_msgs.msg import JointJog
-from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import TransformStamped, Twist, TwistWithCovarianceStamped
-from nav_msgs.msg import Odometry
-from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.duration import Duration
-from rclpy.executors import MultiThreadedExecutor
-from rclpy.node import Node
-from rclpy.parameter import Parameter
-from rclpy.publisher import Publisher
-from rclpy.qos import QoSDurabilityPolicy, QoSProfile
-from sensor_msgs.msg import BatteryState, Imu, JointState, Joy, MagneticField
-from std_msgs.msg import Bool, Empty, String
-from std_srvs.srv import SetBool, Trigger
 from stretch4_body.core.gamepad_control_mappings import ControlMapping
 from stretch4_body.core.gamepad_teleop import GamePadTeleop
-from stretch4_body.utils.stretch_pose_models import RobotJoints
-from stretch4_body.utils.tool_metadata import ToolConfigurationError, get_tool_metadata
+from stretch4_body.utils.tool_metadata import ToolConfigurationError, get_tool_metadata, is_tool_joint
+import rclpy
+from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy
+from rclpy.publisher import Publisher
+from rclpy.exceptions import ParameterNotDeclaredException
+
+from geometry_msgs.msg import Twist
+from geometry_msgs.msg import TransformStamped
+
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import CameraInfo
+from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import Image
+from std_msgs.msg import Header
+from rosgraph_msgs.msg import Clock
+
+from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult
+from sensor_msgs.msg import BatteryState, JointState, Joy
+from std_msgs.msg import Bool, String
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from hello_helpers.stretch4_ros_api import Stretch4ROSDriver, spin_until_shutdown
+from hello_helpers.joy_conversion import check_stretch_joy, get_default_gamepad_state, unpack_joy_to_gamepad_state
+
+
+import tf2_ros
 from tf_transformations import quaternion_from_euler
 
-from .joint_trajectory_server import JointTrajectoryAction
+class _StopFilteredJoint:
+    """A stretch_body lift or arm whose velocity commands go through the driver's
+    _should_send_joint_velocity; everything else passes through."""
+
+    def __init__(self, driver, subsystem, joint):
+        self._driver, self._subsystem, self._joint = driver, subsystem, joint
+
+    def set_velocity(self, v_m, *args, **kwargs):
+        if self._driver._should_send_joint_velocity(self._joint, v_m):
+            return self._subsystem.set_velocity(v_m, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._subsystem, name)
 
 
-class StretchDriver(Node):
-    """ROS 2 driver node interfacing with the Stretch 4 hardware server."""
+class _StopFilteredBase:
+    """The stretch_body base, with velocity commands going through the driver's
+    _should_send_base_velocity."""
 
-    def __init__(self) -> None:
-        """
-        Initialize the StretchDriver node, parameters, topics, services, and control loop.
+    def __init__(self, driver, base):
+        self._driver, self._base = driver, base
 
-        Args:
-            None.
+    def set_velocity(self, vx_m, vy_m, w_r, a_m=None, a_r=None, stiffness=1.0):
+        if self._driver._should_send_base_velocity(vx_m, vy_m, w_r, stiffness):
+            return self._base.set_velocity(vx_m, vy_m, w_r, a_m, a_r, stiffness)
 
-        Returns:
-            None.
-        """
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+class _TeleopRobot:
+    """The robot as handed to stretch4_body's gamepad mapping in handle_joy. The mapping
+    commands the lift, arm and base on every Joy message, stopping them when nothing is
+    pressed; streaming those stops would keep other clients from moving the robot, so after
+    a few stops they're left out (see _should_send_joint_velocity). Everything else passes
+    through to the robot."""
+
+    def __init__(self, driver):
+        self._robot = driver.robot
+        self.lift = _StopFilteredJoint(driver, driver.robot.lift, 'lift_joint')
+        self.arm = _StopFilteredJoint(driver, driver.robot.arm, 'arm_joint')
+        self.base = self.omnibase = _StopFilteredBase(driver, driver.robot.omnibase)
+
+    def __getattr__(self, name):
+        return getattr(self._robot, name)
+
+
+class StretchDriver(Stretch4ROSDriver):
+
+    # How many zero velocity commands a joint or the base gets after it was last commanded to
+    # move; later ones are left out, so stopped joints aren't streamed stops that would keep
+    # other clients from moving them (see _should_send_joint_velocity)
+    ZERO_REPEATS = 3
+
+    # stretch_body routines, and the priority mode the driver is in while one runs; see
+    # _follow_outside_routine
+    ROUTINE_MODES = {
+        'routine_robot_home': Stretch4ROSDriver.homing_mode,
+        'routine_robot_stow': Stretch4ROSDriver.stowing_mode,
+        'routine_blind_dock': Stretch4ROSDriver.seating_mode,
+    }
+
+    # Command joints are discovered from stretch4_body rather than listed here: each
+    # joint's ROS name is its stretch4_body name + "_joint", except the attached tool,
+    # which is commanded as TOOL_JOINT ("gripper_joint") when it is actuated. Its
+    # value is one of the tool's URDF joints (ToolMetadata.tool_joints, e.g. one finger
+    # of the Stretch gripper), in URDF units, reported and commanded alike. Assumes a
+    # single-DOF tool (ToolMetadata is scalar).
+
+    def __init__(self):
         super().__init__('stretch_driver')
         self.get_logger().info("For use with S T R E T C H (TM) RESEARCH EDITION from Hello Robot Inc.")
 
+
+        # joint_limit.<joint>.{lower,upper} follow stretch4_body's soft motion limits; see
+        # _update_joint_limits. The tool's are set from its URDF range below.
+        self._joint_limits = {}
+        self._update_joint_limits(self.robot.status)
+
+        self.velocity_commands = {joint: None for joint in self.command_joints}
+        # Zero velocity commands sent to each joint, and to the base, since it was last
+        # commanded to move; a joint never commanded, or under position control, counts as
+        # stopped. See _should_send_joint_velocity.
+        self._zeros_sent = {joint: self.ZERO_REPEATS for joint in self.command_joints}
+        self._base_zeros_sent = self.ZERO_REPEATS
+        self._base_stiffness_sent = 1.0
+
+        self.command_publishers = {}
+        qos_profile = 10
+        
+        for joint in self.command_joints:
+            self.command_publishers[joint] = self.create_publisher(
+                JointState, f"joint_command_diagnostics/{joint}/command", qos_profile
+        )
+
+        #pprint.pprint(self.robot.robot_params)
+
+        # Velocity Control
+        self.set_vel_functions = {}
+
+        accel_params = []
+        eoa_deadband = self.get_parameter("eoa_velocity_deadband").value
+        for joint, backend in self.joint_backends.items():
+            motion = self.robot.robot_params[backend]['motion']
+            if self._is_end_of_arm(backend):
+                # each velocity command moves the joint by 0.05 s worth of its max speed
+                vel_increment = motion["max"]["vel"]*0.05
+                if joint == self.TOOL_JOINT:
+                    vel_increment = self._tool_actuator_to_command_delta(vel_increment)
+                    to_actuator_vel = lambda v: self._tool_velocity_to_actuator(v, self._tool_urdf_position())
+                else:
+                    to_actuator_vel = lambda v: v
+                self.set_vel_functions[joint] = (
+                    lambda v, a, j=backend, eps=eoa_deadband, step=vel_increment, to_act=to_actuator_vel:
+                        self.robot.end_of_arm.hold_position(j) if abs(v) < eps
+                        else self.robot.end_of_arm.move_by(j, copysign(step, v), v_r=to_act(v), a_r=a))
+            else:
+                self.set_vel_functions[joint] = (
+                    lambda v, a, subsystem=getattr(self.robot, backend): subsystem.set_velocity(v, a_m=a))
+            accel_params.append(Parameter(f"joint_acceleration.{joint}", Parameter.Type.DOUBLE, self._accel(motion['default'])))
+            accel_params.append(Parameter(f"joint_limit.{joint}.acceleration", Parameter.Type.DOUBLE, self._accel(motion['max'])))
+
+
+        accel_params.append(Parameter("joint_acceleration.omnibase.linear", Parameter.Type.DOUBLE,self.robot.robot_params['omnibase']['motion']['default']['accel_xy_m']))
+        accel_params.append(Parameter("joint_acceleration.omnibase.angular", Parameter.Type.DOUBLE,self.robot.robot_params['omnibase']['motion']['default']['accel_w_r']))
+
+        accel_params.append(Parameter("joint_limit.omnibase.linear.acceleration", Parameter.Type.DOUBLE,self.robot.robot_params['omnibase']['motion']['max']['accel_xy_m']))
+        accel_params.append(Parameter("joint_limit.omnibase.angular.acceleration", Parameter.Type.DOUBLE,self.robot.robot_params['omnibase']['motion']['max']['accel_w_r']))
+
+        if self.TOOL_JOINT in self.joint_backends:
+            low, high = self._tool_metadata.urdf_range
+            accel_params.append(Parameter(f"joint_limit.{self.TOOL_JOINT}.lower", Parameter.Type.DOUBLE, float(min(low, high))))
+            accel_params.append(Parameter(f"joint_limit.{self.TOOL_JOINT}.upper", Parameter.Type.DOUBLE, float(max(low, high))))
+
+        
+        #succeeded = self.set_parameters(accel_params)
+        
+        results = self.set_parameters(accel_params)
+        for param, result in zip(accel_params, results):
+            if not result.successful:
+                self.logger.warning(f"Unable to set parameter {param.name}.  Reason: {result.reason}")
+
+
+        # Teleop Joy messages drive the robot through stretch4_body's gamepad mapping (see
+        # handle_joy). Creating it applies the gamepad's own contact sensitivity, so the
+        # driver's is applied after it. It doesn't open the gamepad's USB dongle.
+        self.gamepad_teleop = GamePadTeleop(self.robot)
+        self.teleop_robot = _TeleopRobot(self)
+
+        # stretch_body routines being followed (see _follow_outside_routine): one the driver
+        # runs itself, and one started elsewhere with the mode to return to when it ends
+        self._own_routine = None
+        self._own_routine_returned = False
+        self._outside_routine = None
+        # Set by stop_the_robot when it cancels a routine, so the routine's service call
+        # reports the cancel; cleared when one of the driver's own routines starts
+        self._routine_canceled = False
+        self.robot.set_guarded_contact_sensitivity(self.get_parameter("sensitivity").value)
+
+        self.start()
+
+    def startup_robot(self):
         # Low level API
         self.robot = rc.RobotClient(client_id="ros2_driver")
 
@@ -64,610 +217,177 @@ class StretchDriver(Node):
         if not self.robot.is_homed():
             self.robot.logger.warn('Robot is not homed.')
 
-        # Driver Mode
-        self.declare_parameter('mode', "navigation")
-        mode = self.get_parameter('mode').value
-        self.control_modes = ['position', 'velocity', 'navigation', 'teleop']
-        self.priority_modes = ['homing', 'stowing', 'seating']
-        if mode not in self.control_modes:
-            self.robot.logger.warn(f'given invalid mode={mode}, using navigation instead')
-            mode = 'navigation'
-        self.driver_mode = mode
-        self.driver_mode_lock = Lock()
-        self._routine_canceled = False
-        self.robot.logger.info('mode = ' + str(mode))
-
-        # Robot sensitivity (TODO: read sensitivity mode from the robot)
-        self.declare_parameter('sensitivity', "default")
-        self.sensitivity = self.get_parameter('sensitivity').value
-        self.robot.logger.info('sensitivity = ' + str(self.sensitivity))
-
-        # Runstop management
-        self.prev_runstop_state = None
-        self.prerunstop_mode = None
-
-        # Callback groups
-        self.main_group = ReentrantCallbackGroup()
-        self.mutex_group = MutuallyExclusiveCallbackGroup()
-
-        # Publishers
-        latching_qos = QoSProfile(
-            depth=1,
-            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL
-        )
-        self.odom_pub = self.create_publisher(Odometry, 'wheel_odom', 1)
-        self.homed_pub = self.create_publisher(Bool, 'is_homed', latching_qos)
-        self.mode_pub = self.create_publisher(String, 'mode', latching_qos)
-        self.tool_pub = self.create_publisher(String, 'tool', latching_qos)
-        self.sensitivity_pub = self.create_publisher(String, 'sensitivity', latching_qos)
-        self.runstop_event_pub = self.create_publisher(Bool, 'is_runstopped', latching_qos)
-        self.joint_state_pub = self.create_publisher(JointState, 'joint_states', 1)
-        self.battery_pub = self.create_publisher(BatteryState, 'battery', 1)
-        self.diagnostics_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 1) # Diagnostics are centralized, so we publish to a single global /diagnostics topic
-        self.lease_holder_pub = self.create_publisher(DiagnosticStatus, 'server_lease_holder', 1)
-        self.joint_state_diagnostics_pub = self.create_publisher(DiagnosticArray, 'joint_states_diagnostics', 1)
-        self.stop_event_pub = self.create_publisher(Empty, 'stop_the_robot_event', 10)
-
-        # Saved Message States (for latched topics)
-        self.last_published_value = {}
-
-        # Subscribers
-        self.create_subscription(Twist, "cmd_vel", self.twist_callback, 1, callback_group=self.main_group)
-        self.create_subscription(TwistWithCovarianceStamped, "cmd_vel_stiff", self.stiff_twist_callback, 1, callback_group=self.main_group)
-        self.create_subscription(JointJog, "joint_vel", self.velocity_callback, 1, callback_group=self.main_group)
-        self.create_subscription(Joy, "joy", self.joy_callback, 1, callback_group=self.main_group)
-
-        # Tool Info Params
-        tool_name = self.robot.params.get('tool')
+        # Unit conversions for the attached tool (gripper); None if there is no tool, or
+        # it is passive (e.g. a tablet) and so has no ToolMetadata.
+        self._tool_name = self.robot.params.get('tool')
         try:
-            tool_metadata = get_tool_metadata(tool_name)
-            tool_is_actuated = bool(tool_metadata.actuated_joints)
-            tool_joints = tool_metadata.tool_joints
-        except ToolConfigurationError:
-            # No tool configured, or a passive tool (e.g. a tablet) with no ToolMetadata.
-            tool_metadata = None
-            tool_is_actuated = False
-            tool_joints = []
-        self.tool_is_actuated = tool_is_actuated
-        self.declare_parameter("tool_info.name", tool_name or "unknown")
-        self.declare_parameter("tool_info.is_actuated", tool_is_actuated)
-        self.declare_parameter("tool_info.tool_joints", tool_joints)
-        # Ranges in URDF units, so a client can size jog increments and sliders from the tool.
-        if tool_metadata is not None and tool_is_actuated:
-            urdf_low, urdf_high = tool_metadata.urdf_range
-            aperture_low, aperture_high = tool_metadata.aperture_range
-            self.declare_parameter("tool_info.urdf_range", [float(urdf_low), float(urdf_high)])
-            self.declare_parameter(
-                "tool_info.aperture_range", [float(aperture_low), float(aperture_high)]
-            )
-            self.declare_parameter(
-                "tool_info.position_tolerance", float(tool_metadata.position_tolerance)
-            )
-
-        # Velocity Control
-        self.set_vel_functions = {}
-        self.joint_metadata_cache: dict[str, RobotJoints | None] = {}
-
-        if hasattr(self.robot, 'lift'):
-            self.set_vel_functions['lift_joint'] = lambda v, a:  self.robot.lift.set_velocity(v, a_m=a)
-            self.joint_metadata_cache['lift_joint'] = RobotJoints.lift
-            self.declare_parameter("joint_acceleration.lift",self.robot.robot_params['lift']['motion']['default']['accel_m'])
-            self.declare_parameter("joint_velocity.lift",self.robot.robot_params['lift']['motion']['default']['vel_m'])
-        if hasattr(self.robot, 'arm'):
-            self.set_vel_functions['arm_joint'] = lambda v, a:  self.robot.arm.set_velocity(v, a_m=a)
-            self.joint_metadata_cache['arm_joint'] = RobotJoints.arm
-            self.declare_parameter("joint_acceleration.arm",self.robot.robot_params['arm']['motion']['default']['accel_m'])
-            self.declare_parameter("joint_velocity.arm",self.robot.robot_params['arm']['motion']['default']['vel_m'])
-        if hasattr(self.robot, 'end_of_arm') and hasattr(self.robot.end_of_arm, 'joints'):
-            end_of_arm = self.robot.end_of_arm
-            for joint in end_of_arm.joints:
-                joint_client = getattr(end_of_arm, joint, None)
-                if joint_client is None:
-                    continue
-                joint_metadata = RobotJoints.get_joint_by_name(joint)
-                is_gripper = joint_metadata is RobotJoints.gripper
-
-                set_vel_fn = lambda d, a, j=joint: self.robot.end_of_arm.hold_position(j) if d == 0.0 else self.robot.end_of_arm.move_by(j, d, a_r = a)
-                self.set_vel_functions[f'{joint}_joint'] = set_vel_fn
-                self.joint_metadata_cache[f'{joint}_joint'] = joint_metadata
-
-                if is_gripper and not tool_is_actuated:
-                    continue
-
-                vel = self.robot.robot_params[joint]['motion']['default']['vel']
-
-                if is_gripper:
-                    # add a generic gripper joint for utility
-                    self.set_vel_functions['gripper_joint'] = set_vel_fn
-                    self.joint_metadata_cache['gripper_joint'] = RobotJoints.gripper
-
-                    vel = tool_metadata.position_independent_velocity_limit("urdf")
-                    self.declare_parameter("joint_velocity.gripper", vel)
-
-                self.declare_parameter(f"joint_acceleration.{joint}",self.robot.robot_params[joint]['motion']['default']['accel'])
-                self.declare_parameter(f"joint_velocity.{joint}", vel)
-
-
-
-        self.declare_parameter("joint_acceleration.omnibase.linear", self.robot.robot_params['omnibase']['motion']['default']['accel_xy_m'])
-        self.declare_parameter("joint_acceleration.omnibase.angular", self.robot.robot_params['omnibase']['motion']['default']['accel_w_r'])
-        self.declare_parameter("joint_velocity.omnibase.linear", self.robot.robot_params['omnibase']['motion']['default']['vel_xy_m'])
-        self.declare_parameter("joint_velocity.omnibase.angular", self.robot.robot_params['omnibase']['motion']['default']['vel_w_r'])
-
-        # Services
-        self.stop_the_robot_service = self.create_service(
-            Trigger,
-            'stop_the_robot',
-            self.stop_the_robot_callback,
-            callback_group=self.main_group
-        )
-        self.freewheel_the_robot_service = self.create_service(
-            Trigger,
-            'freewheel_the_robot',
-            self.freewheel_the_robot_callback,
-            callback_group=self.main_group
-        )
-        self.home_the_robot_service = self.create_service(
-            Trigger,
-            'home_the_robot',
-            self.home_the_robot_callback,
-            callback_group=self.main_group
-        )
-        self.stow_the_robot_service = self.create_service(
-            Trigger,
-            'stow_the_robot',
-            self.stow_the_robot_callback,
-            callback_group=self.main_group
-        )
-        self.seat_dock_service = self.create_service(
-            Trigger,
-            'seat_into_dock',
-            self.seat_dock_callback,
-            callback_group=self.main_group,
-        )
-        self.runstop_service = self.create_service(
-            SetBool,
-            'runstop_the_robot',
-            self.runstop_service_callback,
-            callback_group=self.main_group
-        )
-
-        # TF2
-        self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
-
-        # Namespace
-        ns = self.get_namespace().strip('/')
-        self.prefix = ns + '/' if ns else ''
-        if ns:
-            self.robot.logger.info(f"namespace = {self.prefix}")
-
-        # Parameters (see also 'mode' parameter above)
-        self.declare_parameter('broadcast_odom_tf', False) # based on wheel odometry
-        self.broadcast_odom_tf = self.get_parameter('broadcast_odom_tf').value
-        self.robot.logger.info(f'broadcast_odom_tf = {self.broadcast_odom_tf}')
-
-        self.declare_parameter('action_timeout', 3.0, ParameterDescriptor(
-            type=ParameterType.PARAMETER_DOUBLE,
-            description='Default timeout (sec) for execution of joint traj action',
-        ))
-        action_timeout = self.get_parameter('action_timeout').value
-        self.action_timeout_duration = Duration(seconds=action_timeout)
-        self.robot.logger.info(f"action timeout = {action_timeout} s")
-
-        self.declare_parameter('velocity_timeout', 0.5, ParameterDescriptor(
-            type=ParameterType.PARAMETER_DOUBLE,
-            description='Default timeout (sec) for velocity control',
-        ))
-        velocity_timeout = self.get_parameter('velocity_timeout').value
-        self.velocity_timeout_duration = Duration(seconds=velocity_timeout)
-        self.robot.logger.info(f"velocity timeout = {velocity_timeout} s")
-
-        self.add_on_set_parameters_callback(self.parameter_callback)
-
-        self.gamepad_teleop = GamePadTeleop(self.robot)
-
-        # Actions
-        self.joint_trajectory_action = JointTrajectoryAction(self)
-
-        # Start timer for control loop
-        self.timer = self.create_timer(
-            1.0 / 100,
-            self.control_loop,
-            callback_group=self.mutex_group,
-        )
-
-    def change_mode(self, new_mode):
-        with self.driver_mode_lock:
-            self.driver_mode = new_mode
-        self.robot.logger.info(f'Changed to mode = {self.driver_mode}')
-
-    def restore_mode_after_routine(self, last_driver_mode):
-        with self.driver_mode_lock:
-            if self.driver_mode == 'runstopped':
-                # Runstopped during the routine: stay runstopped, and return to the
-                # pre-routine mode (not the routine's mode) when the runstop is released
-                self.prerunstop_mode = last_driver_mode
-                return
-            self.driver_mode = last_driver_mode
-        self.robot.logger.info(f'Changed to mode = {last_driver_mode}')
-
-    def _queue_stop_all_actuators(self) -> None:
-        """
-        Queue hardware stop commands on the base and all calibrated ranged joints.
-
-        Caller must hold driver_mode_lock.
-
-        Args:
-            None.
-
-        Returns:
-            None.
-        """
-        self.robot.omnibase.hard_stop()
-        if hasattr(self.robot, 'lift') and self.robot.lift.is_homed():
-            self.robot.lift.move_by(0.0)
-        if hasattr(self.robot, 'arm') and self.robot.arm.is_homed():
-            self.robot.arm.move_by(0.0)
-        if hasattr(self.robot, 'end_of_arm') and hasattr(self.robot.end_of_arm, 'joints'):
-            for joint in self.robot.end_of_arm.joints:
-                if self.robot.end_of_arm.is_homed(joint):
-                    self.robot.end_of_arm.hold_position(joint)
-
-    def home_the_robot(self) -> tuple[bool, str]:
-        """
-        Execute the robot homing routine and restore the prior driver mode on completion.
-
-        Stops calibrated actuators and returns False if the routine is canceled mid-flight.
-
-        Args:
-            None.
-
-        Returns:
-            A tuple of (succeeded, message) describing homing completion status.
-        """
-        with self.driver_mode_lock:
-            can_home = self.driver_mode in self.control_modes
-            last_driver_mode = copy.copy(self.driver_mode)
-            if can_home:
-                self._routine_canceled = False
-        if not can_home:
-            errmsg = f'Cannot home while in mode={last_driver_mode}.'
-            self.robot.logger.error(errmsg)
-            return False, errmsg
-        self.change_mode('homing')
-        finished, _rid = self.robot.routines.routine_robot_home(
-            do_push=False, wait_on_completion=True, timeout=60, do_pull=False)
-        with self.driver_mode_lock:
-            canceled = self._routine_canceled
-            if canceled:
-                self._queue_stop_all_actuators()
-        self.restore_mode_after_routine(last_driver_mode)
-        if canceled:
-            return False, 'Homing routine canceled.'
-        if not finished:
-            return False, 'Homing routine did not complete.'
-        return True, 'Homed.'
-
-    def stow_the_robot(self) -> tuple[bool, str]:
-        """
-        Execute the robot stowing routine and restore the prior driver mode on completion.
-
-        Stops calibrated actuators and returns False if the routine is canceled mid-flight.
-
-        Args:
-            None.
-
-        Returns:
-            A tuple of (succeeded, message) describing stowing completion status.
-        """
-        with self.driver_mode_lock:
-            can_stow = self.driver_mode in self.control_modes
-            last_driver_mode = copy.copy(self.driver_mode)
-            if can_stow:
-                self._routine_canceled = False
-        if not can_stow:
-            errmsg = f'Cannot stow while in mode={last_driver_mode}.'
-            self.robot.logger.error(errmsg)
-            return False, errmsg
-        self.change_mode('stowing')
-        finished, _rid = self.robot.routines.routine_robot_stow(
-            do_push=False, wait_on_completion=True, timeout=30, do_pull=False)
-        with self.driver_mode_lock:
-            canceled = self._routine_canceled
-            if canceled:
-                # RobotServer drops actuator commands while a routine is active, so queue
-                # the stop here after routine_robot_stow returns to routine_nop.
-                self._queue_stop_all_actuators()
-        self.restore_mode_after_routine(last_driver_mode)
-        if canceled:
-            return False, 'Stowing routine canceled.'
-        if not finished:
-            return False, 'Stowing routine did not complete.'
-        return True, 'Stowed.'
-
-    def seat_into_dock(self) -> tuple[bool, str]:
-        """
-        Execute the blind docking routine to seat the robot onto the charging dock.
-
-        Returns False and freewheels the base if the routine is canceled before completion.
-
-        Args:
-            None.
-
-        Returns:
-            A tuple of (succeeded, message) indicating electrical contact status.
-        """
-        with self.driver_mode_lock:
-            can_seat = self.driver_mode in self.control_modes
-            last_driver_mode = copy.copy(self.driver_mode)
-            if can_seat:
-                self._routine_canceled = False
-        if not can_seat:
-            errmsg = f'Cannot seat_into_dock while in mode={last_driver_mode}.'
-            self.robot.logger.error(errmsg)
-            return False, errmsg
-        self.change_mode('seating')
-        succeeded, _rid = self.robot.routines.routine_blind_dock(
-            do_push=False, wait_on_completion=True, do_pull=False)
-        with self.driver_mode_lock:
-            if self._routine_canceled:
-                # Clear residual wheel commands queued during routine teardown on cancel.
-                self.robot.omnibase.enable_freewheel_mode()
-                succeeded = False
-        self.restore_mode_after_routine(last_driver_mode)
-        return bool(succeeded), 'Success' if succeeded else 'Failure'
-
-    def runstop_the_robot(self, runstopped, just_change_mode=False):
-        if runstopped:
-            with self.driver_mode_lock:
-                already_runstopped = self.driver_mode == 'runstopped'
-                if not already_runstopped:
-                    self.prerunstop_mode = copy.copy(self.driver_mode)
-            if already_runstopped:
-                return
-            self.change_mode('runstopped')
-            if not just_change_mode:
-                self.robot.power_periph.trigger_runstop()
-        else:
-            with self.driver_mode_lock:
-                already_not_runstopped = self.driver_mode != 'runstopped'
-            if already_not_runstopped:
-                return
-            self.change_mode(self.prerunstop_mode)
-            if not just_change_mode:
-                self.robot.power_periph.clear_runstop()
-
-    def stop_the_robot_callback(
-        self, request: Trigger.Request, response: Trigger.Response
-    ) -> Trigger.Response:
-        """
-        Cancel active routines or trajectories and command all actuators to stop.
-
-        Args:
-            request: Empty trigger request.
-            response: Trigger response populated with completion status and message.
-
-        Returns:
-            The populated Trigger.Response indicating all actuators were commanded to stop.
-        """
-        with self.joint_trajectory_action.latest_goal_lock:
-            self.joint_trajectory_action.latest_goal_uuid = None
-
-        with self.driver_mode_lock:
-            if self.driver_mode in self.priority_modes:
-                self._routine_canceled = True
-                self.robot.routines.cancel_routine(do_push=False)
-            self._queue_stop_all_actuators()
-
-        self.stop_event_pub.publish(Empty())
-        self.robot.logger.info('Received stop_the_robot service call, so commanded all actuators to stop.')
-        response.success = True
-        response.message = 'Stopped the robot.'
-        return response
-
-    def freewheel_the_robot_callback(self, request, response):
-        with self.driver_mode_lock:
-            self.robot.base.enable_freewheel_mode()
-
-        self.robot.logger.info('Received freewheel_the_robot service call, so commanded wheels to release control.')
-        response.success = True
-        response.message = 'Freewheeled the robot.'
-        return response
-
-    def home_the_robot_callback(self, request, response):
-        self.robot.logger.debug('Received home_the_robot service call.')
-        did_succeed, msg = self.home_the_robot()
-        response.success = did_succeed
-        response.message = msg
-        return response
-
-    def stow_the_robot_callback(self, request, response):
-        self.robot.logger.debug('Received stow_the_robot service call.')
-        did_succeed, msg = self.stow_the_robot()
-        response.success = did_succeed
-        response.message = msg
-        return response
-
-    def seat_dock_callback(self, request, response):
-        self.robot.logger.debug('Received seat_into_dock service call.')
-        did_succeed, msg = self.seat_into_dock()
-        response.success = did_succeed
-        response.message = msg
-        return response
-
-    def runstop_service_callback(self, request, response):
-        self.runstop_the_robot(request.data)
-        response.success = True
-        response.message = 'is_runstopped: {0}'.format(request.data)
-        return response
-
-    def _gripper_position_urdf(self, joint_metadata) -> float:
-        """
-        The gripper's current position in the tool's `urdf` unit type, for evaluating a
-        position-dependent conversion.
-
-        Taken from the actuator reading; SG4's gripper_conversion['finger_rad'] is a chord-model
-        half-angle, not its urdf unit type. Falls back to mid-range when status is unavailable.
-        """
-        try:
-            status = self.robot.status.get('end_of_arm', {}).get(joint_metadata.value, {})
-            return joint_metadata.actuator_to_urdf(status['pos'])
-        except (AttributeError, KeyError, TypeError):
-            low, high = joint_metadata.urdf_range
-            return (low + high) / 2.0
-
-    def velocity_callback(self, jointjog_msg: JointJog) -> None:
-        """
-        Queue velocity commands for Stretch ranged joints in velocity or navigation mode.
-
-        Only JointJog.velocities is parsed; JointJog.displacements is ignored.
-
-        Args:
-            jointjog_msg: Incoming JointJog command specifying joint names, velocities, and duration.
-
-        Returns:
-            None.
-        """
-        with self.driver_mode_lock:
-            if self.driver_mode not in ['velocity', 'navigation']:
-                self.robot.logger.warn(f'Must be in velocity or navigation mode to service JointJog msg. Current mode = {self.driver_mode}.')
-                return
-
-            # Queue velocity commands
-            for i, joint in enumerate(jointjog_msg.joint_names):
-
-                if joint not in self.set_vel_functions.keys():
-                    self.robot.logger.warn(f"Received velocity command for unexpected joint: {joint}")
-                    continue
-
-                joint_metadata = self.joint_metadata_cache.get(joint)
-                acceleration_key = joint_metadata.value if joint_metadata else joint.split('_joint')[0]
-                acceleration_param = self.get_parameter_or(f"joint_acceleration.{acceleration_key}",None).value
-
-                joint_velocity = jointjog_msg.velocities[i]
-                duration = jointjog_msg.duration
-
-                if joint_metadata is RobotJoints.gripper:
-                    # move_by() takes a displacement in this tool's command units (Pct for SG4,
-                    # aperture meters for PG4), so scale the rate by duration as the wrist joints do,
-                    # then convert with convert_delta(), which is exact across PG4's linkage.
-                    delta_urdf = joint_velocity * duration
-                    at_urdf = self._gripper_position_urdf(joint_metadata)
-                    joint_velocity = joint_metadata.convert_delta(
-                        delta_urdf, "urdf", "command", at_urdf
-                    )
-
-                elif joint_metadata in (RobotJoints.wrist_pitch, RobotJoints.wrist_roll, RobotJoints.wrist_yaw):
-                    # account for move_by (lack of velocity control)
-                    joint_velocity *= duration
-
-                self.set_vel_functions[joint](joint_velocity, acceleration_param)
-
-            # Set timeout (TODO)
-            self.robot.logger.debug(str(self.robot.cmd_dict))
-
-    def joy_callback(self, joy_msg: Joy) -> None:
-        """
-        Queue teleoperation motion commands from a Joy message when in teleop mode.
-
-        Args:
-            joy_msg: Joy message formatted according to hello_helpers.joy_conversion.
-
-        Returns:
-            None.
-        """
-        state = jc.unpack_joy_to_gamepad_state(joy_msg)
-
-        with self.driver_mode_lock:
-            if self.driver_mode != 'teleop':
-                self.robot.logger.warn(f'Must be in teleop mode to service Joy msg. Current mode = {self.driver_mode}.')
-                return
-
-            self.gamepad_teleop.controller_state = state
-            ControlMapping.JOINT_SPACE.do_motion(self.robot, self.gamepad_teleop)
-
-    def twist_callback(self, twist: Twist) -> None:
-        """
-        Queue mobile base planar velocity commands in navigation or velocity mode.
-
-        Args:
-            twist: Desired planar linear (m/s) and angular (rad/s) velocities.
-
-        Returns:
-            None.
-        """
-        linear_acc = self.get_parameter_or("joint_acceleration.omnibase.linear",None).value
-        angular_acc = self.get_parameter_or("joint_acceleration.omnibase.angular",None).value
-        with self.driver_mode_lock:
-            if self.driver_mode not in ['navigation', 'velocity']:
-                self.robot.logger.warn(f'Must be in {['navigation', 'velocity']} modes to service Twist msg. Current mode = {self.driver_mode}.')
-                return
-            self.robot.omnibase.set_velocity(vx_m = twist.linear.x,
-                                             vy_m = twist.linear.y,
-                                             w_r = twist.angular.z,
-                                             a_m = linear_acc,
-                                             a_r = angular_acc
-                                            )
-
-    def stiff_twist_callback(self, stiff_twist: TwistWithCovarianceStamped) -> None:
-        """
-        Queue mobile base planar velocity and wheel stiffness commands in navigation or velocity mode.
-
-        Args:
-            stiff_twist: Desired base Twist message encoding wheel stiffness in covariance.
-
-        Returns:
-            None.
-        """
-        linear_acc = self.get_parameter_or("joint_acceleration.omnibase.linear",None).value
-        angular_acc = self.get_parameter_or("joint_acceleration.omnibase.angular",None).value
-        stiffness = 1.0 if stiff_twist.twist.covariance[-1] == 0.0 else stiff_twist.twist.covariance[0]
-        with self.driver_mode_lock:
-            if self.driver_mode not in ['navigation', 'velocity']:
-                self.robot.logger.warn(f'Must be in {['navigation', 'velocity']} modes to service Twist msg. Current mode = {self.driver_mode}.')
-                return
-            self.robot.omnibase.set_velocity(vx_m = stiff_twist.twist.twist.linear.x,
-                                             vy_m = stiff_twist.twist.twist.linear.y,
-                                             w_r = stiff_twist.twist.twist.angular.z,
-                                             a_m = linear_acc,
-                                             a_r = angular_acc,
-                                             stiffness=stiffness,
-                                            )
-
-    def update_latched_value(self, pub: Publisher, value: Any):
-        key = pub.topic
-        if value == self.last_published_value.get(key):
-            return
-        msg = pub.msg_type()
-        msg.data = value
-        pub.publish(msg)
-        self.last_published_value[key] = value
-
-    def control_loop(self):
-        # Capture driver mode
-        current_mode = None
-        with self.driver_mode_lock:
-            current_mode = self.driver_mode
-
-        ##################################################
-        # Publish status
+            self._tool_metadata = get_tool_metadata(self._tool_name)
+        except ToolConfigurationError as e:
+            self._tool_metadata = None
+            self.get_logger().info(f"No actuated tool ({e}).")
+        self._tool_is_actuated = bool(self._tool_metadata and self._tool_metadata.actuated_joints)
+
+        # Discover the command joints, as {ROS command joint: stretch4_body joint name}:
+        # top-level subsystems whose status is a joint's (the lift and arm), then the
+        # end of arm's joints (wrists and tool).
         self.robot.pull_status()
-        robot_status = copy.deepcopy(self.robot.status) # get copy of the current robot status
-        # use current time as stamp
-        current_clock = self.get_clock().now()
-        current_time = current_clock.to_msg()
+        self._status_paths = {}
+        self._motor_to_joint_scales = {}
+        self.joint_backends = {}
+        for name, status in self.robot.status.items():
+            if self._is_joint_status(status) and hasattr(self.robot, name):
+                self.joint_backends[f"{name}_joint"] = name
+        for name in getattr(getattr(self.robot, 'end_of_arm', None), 'joints', []):
+            if not is_tool_joint(name):
+                self.joint_backends[f"{name}_joint"] = name
+            elif self._tool_is_actuated:
+                self.joint_backends[self.TOOL_JOINT] = name
+        self.command_joints = list(self.joint_backends)
+        self.velocity_joints = list(self.joint_backends)
+        self.get_logger().info(f"Command joints: {self.joint_backends}")
 
-        # publish server lease holder information
-        lease_holder_msg = DiagnosticStatus()
-        lease_holder_msg.name = self.prefix + 'server_lease_holder'
-        lease_holder_msg.level = DiagnosticStatus.OK
-        for key in ["lease_holder","lease_holder_priority","lease_expiry"]:
-            lease_holder_msg.values.append(KeyValue(key=key, value=str(robot_status['server'][key])))
-        lease_holder_msg.values.append(KeyValue(key="lease_expired", value=str(time.monotonic() > robot_status['server']['lease_expiry'])))
-        lease_holder_msg.values.append(KeyValue(key="routine_active", value=str(self.robot.routines.status['active_routine'] != 'routine_nop')))
-        self.lease_holder_pub.publish(lease_holder_msg)
+    def backend_joint_name(self, name):
+        return self.joint_backends.get(name, name)
 
-        # obtain odometry
+    def _is_end_of_arm(self, backend):
+        return backend in getattr(getattr(self.robot, 'end_of_arm', None), 'joints', [])
+
+    @staticmethod
+    def _accel(motion_limits):
+        """A joint's acceleration from its stretch4_body motion params (m/s^2 or rad/s^2)."""
+        for key in ('accel_m', 'accel_r', 'accel'):
+            if key in motion_limits:
+                return motion_limits[key]
+        return None
+
+    # --- reading joints out of stretch4_body's status --------------------------
+
+    @staticmethod
+    def _is_joint_status(status):
+        return isinstance(status, dict) and 'pos' in status and 'vel' in status
+
+    def _find_status_path(self, robot_status, backend):
+        """Path to the shallowest dict keyed `backend` that is a joint's status (has its
+        own 'pos' and 'vel'). Searching shallowest-first matters: safety_layer data is
+        copied into each subsystem's status and contains deeper dicts keyed by joint
+        names (e.g. the self-collision sentry's per-joint state) that aren't joints."""
+        level = [((), robot_status)]
+        seen = set()
+        while level:
+            next_level = []
+            for path, d in level:
+                for key, value in d.items():
+                    if not isinstance(value, dict) or id(value) in seen:
+                        continue
+                    seen.add(id(value))
+                    if key == backend and self._is_joint_status(value):
+                        return path + (key,)
+                    next_level.append((path + (key,), value))
+            level = next_level
+        return None
+
+    def _joint_status(self, robot_status, backend):
+        """The status dict for stretch4_body joint `backend`, or None if it isn't there."""
+        path = self._status_paths.get(backend)
+        if path is None:
+            path = self._status_paths[backend] = self._find_status_path(robot_status, backend)
+            if path is None:
+                return None
+        status = robot_status
+        for key in path:
+            status = status[key]
+        return status
+
+    @staticmethod
+    def _status_field(status, *keys, default=None):
+        """First of `keys` found in a joint's status, or in its 'motor' sub-dict (where
+        stepper-driven joints such as the lift and arm keep their motor-level values)."""
+        for d in (status, status.get('motor', {})):
+            for key in keys:
+                if key in d:
+                    return d[key]
+        return default
+
+    def _stepper_position_error(self, backend, status):
+        """(error in joint units, error in motor rad) from a stepper joint's controller, or
+        None for joints without a stepper (the Feetech servos). The joint-unit value is None
+        until the motor-to-joint scale is known: stretch4_body converts motor angle to joint
+        position by a fixed factor, which is read off the status once the motor is far
+        enough from zero to divide by."""
+        motor = status.get('motor')
+        if not isinstance(motor, dict) or 'err' not in motor:
+            return None
+        scale = self._motor_to_joint_scales.get(backend)
+        if scale is None and abs(motor['pos']) > 1.0:
+            scale = self._motor_to_joint_scales[backend] = status['pos'] / motor['pos']
+        return (motor['err'] * scale if scale is not None else None), motor['err']
+
+    def _ros_joint_states(self, joint, pos, vel):
+        """(name, position, velocity) for each /joint_states entry of a command joint."""
+        if joint == self.TOOL_JOINT:
+            # The tool's URDF joints, and the command joint itself in the same units.
+            meta = self._tool_metadata
+            urdf_pos, urdf_vel = meta.actuator_to_urdf(pos), meta.actuator_to_urdf_velocity(vel, pos)
+            return [(name, urdf_pos, urdf_vel) for name in [*meta.tool_joints, joint]]
+        if joint in self.SPLIT_JOINTS:
+            links = self.SPLIT_JOINTS[joint]
+            return [(link, pos/len(links), vel/len(links)) for link in links]
+        return [(joint, pos, vel)]
+            
+    def _get_push_interval(self):
+        return 0.2
+            
+    def push_robot_command(self):
+        for joint in self.velocity_commands:
+            try:
+                mode = self.get_parameter(f"joint_mode.{joint}").value
+            except ParameterNotDeclaredException:
+                self.logger.error(
+                    f"Joint name {joint} not found in mode parameters while pushing command to robot.  Make sure you're calling check_and_set_joint_vel not set_joint_velocity.",
+                    throttle_duration_sec=5.0,
+                )
+                continue
+
+            if mode == "velocity" and self.velocity_commands[joint] is not None:
+                last_sent = self.velocity_commands[joint]["last_sent"]
+                target,a = self.velocity_commands[joint]["target"]
+                if self.get_clock().now() - last_sent > Duration(seconds=self._get_push_interval()):
+                    #self.logger.warn(f"Sending velocity {target} to joint {joint}")
+                    self.set_joint_velocity(joint,target,a)
+        
+        self.robot.push_command()
+
+    def get_robot_status(self):
+        self.robot.pull_status()
+        status = copy.deepcopy(self.robot.status)
+        self._update_joint_limits(status)
+        return status
+
+    def _update_joint_limits(self, robot_status):
+        """Set joint_limit.<joint>.{lower,upper} from each joint's soft motion limits in
+        stretch4_body's status: its range minus padding, narrowed by any user limits. They
+        can change at runtime (user limits), and the wrist's only exist once it's
+        calibrated, so this runs on every status update and sets only what changed."""
+        changed = []
+        for joint, backend in self.joint_backends.items():
+            if joint == self.TOOL_JOINT:
+                continue
+            status = self._joint_status(robot_status, backend)
+            limits = None if status is None else status.get('soft_motion_limits')
+            if limits is None or None in limits:
+                continue
+            limits = (float(limits[0]), float(limits[1]))
+            if self._joint_limits.get(joint) != limits:
+                self._joint_limits[joint] = limits
+                changed += [Parameter(f"joint_limit.{joint}.lower", Parameter.Type.DOUBLE, limits[0]),
+                            Parameter(f"joint_limit.{joint}.upper", Parameter.Type.DOUBLE, limits[1])]
+        if changed:
+            for param, result in zip(changed, self.set_parameters(changed)):
+                if not result.successful:
+                    self.get_logger().warn(f"Couldn't set {param.name}: {result.reason}")
+            self.get_logger().info(f"Joint limits from stretch4_body: {self._joint_limits}")
+    
+    def get_odom(self, robot_status, status_time) -> Odometry:
         x = float(robot_status['omnibase']['x'])
         y = float(robot_status['omnibase']['y'])
         theta = float(robot_status['omnibase']['theta'])
@@ -676,27 +396,11 @@ class StretchDriver(Node):
         theta_vel = float(robot_status['omnibase']['theta_vel'])
 
         q = quaternion_from_euler(0.0, 0.0, theta)
-
-        if self.broadcast_odom_tf:
-            # publish odometry via TF
-            t = TransformStamped()
-            t.header.stamp = current_time
-            t.header.frame_id = self.prefix + 'wheel_odom'
-            t.child_frame_id = self.prefix + 'base_footprint'
-            t.transform.translation.x = x
-            t.transform.translation.y = y
-            t.transform.translation.z = 0.0
-            t.transform.rotation.x = q[0]
-            t.transform.rotation.y = q[1]
-            t.transform.rotation.z = q[2]
-            t.transform.rotation.w = q[3]
-            self.tf_broadcaster.sendTransform(t)
-
-        # publish odometry via the wheel_odom topic
+        
         odom = Odometry()
-        odom.header.stamp = current_time
-        odom.header.frame_id = self.prefix + 'wheel_odom'
-        odom.child_frame_id = self.prefix + 'base_footprint'
+        odom.header.stamp = status_time
+        odom.header.frame_id = self.frame_id('wheel_odom')
+        odom.child_frame_id = self.frame_id('base_footprint')
         odom.pose.pose.position.x = x
         odom.pose.pose.position.y = y
         odom.pose.pose.orientation.x = q[0]
@@ -706,115 +410,394 @@ class StretchDriver(Node):
         odom.twist.twist.linear.x = x_vel
         odom.twist.twist.linear.y = y_vel
         odom.twist.twist.angular.z = theta_vel
-        self.odom_pub.publish(odom)
+        return odom
 
-        # publish homed status
-        self.update_latched_value(self.homed_pub, bool(self.robot.is_homed()))
+    def get_homed(self, robot_status, status_time) -> Bool:
+        return bool(self.robot.is_homed())
 
-        # publish runstop event
-        runstop_event_data = bool(robot_status['power_periph']['runstop_event'])
-        self.update_latched_value(self.runstop_event_pub, runstop_event_data)
+    def get_mode(self, robot_status, status_time) -> String:
+        """The driver's mode, after following any stretch_body routine started outside the
+        driver (e.g. the gamepad's stow); see _follow_outside_routine."""
+        routine = robot_status.get('routines', {}).get('active_routine', 'routine_nop')
+        with self.driver_mode_lock:
+            self._follow_outside_routine(routine)
+            return self.get_parameter("mode").value
 
-        # if (the driver starts with the robot already in runstop) or (the user has changed runstop state using the physical button)
-        if (self.prev_runstop_state is None and runstop_event_data) or (self.prev_runstop_state is not None and runstop_event_data != self.prev_runstop_state):
-            self.runstop_the_robot(runstop_event_data, just_change_mode=True) # just updates the driver's mode w/o calling the power_periph APIs
-        self.prev_runstop_state = runstop_event_data
+    def _follow_outside_routine(self, routine):
+        """Put the driver in a routine's priority mode while stretch_body runs a homing,
+        stowing or seating routine that something else started, and return to the previous
+        mode when it ends, as for the driver's own routines (_run_priority_routine).
+        `routine` is stretch_body's active routine."""
+        if self._own_routine is not None:
+            # One of the driver's own routines, whose mode _run_priority_routine manages. It
+            # stays the driver's until stretch_body no longer reports it, after the call returns.
+            if self._own_routine_returned and routine != self._own_routine:
+                self._own_routine = None
+            return
 
-        # publish stretch_driver operation mode
-        self.update_latched_value(self.mode_pub, current_mode)
+        mode = self.robot_mode()
+        if self._outside_routine is None:
+            routine_mode = self.ROUTINE_MODES.get(routine)
+            if routine_mode is not None and mode in self.control_modes:
+                self._outside_routine = (routine, mode)
+                self.logger.info(f"stretch_body is running {routine}, started outside the driver; "
+                                 f"changing to mode {routine_mode} until it ends.")
+                self.change_mode(routine_mode)
+            return
 
-        # publish end of arm tool
-        self.update_latched_value(self.tool_pub, self.robot.params['tool'])
+        started, previous_mode = self._outside_routine
+        if routine == started:
+            return
+        self._outside_routine = None
+        self.logger.info(f"{started}, started outside the driver, has ended.")
+        if mode == self.runstopped_mode:
+            # Runstopped during the routine: releasing the runstop returns to the mode from
+            # before the routine, not to the routine's
+            self.prerunstop_mode = previous_mode
+        else:
+            self.return_to_mode(previous_mode)
 
-        # publish sensitivity
-        self.update_latched_value(self.sensitivity_pub, self.sensitivity)
-
-        # publish joint state and joint state diagnostics
+    def get_tool(self, robot_status, status_time) -> String:
+        return self.robot.params['tool']
+                                   
+    def get_sensitivity(self, robot_status, status_time) -> String:
+        return self.get_parameter("sensitivity").value
+    
+    def get_runstop(self, robot_status, status_time) -> Bool:
+        is_runstopped = bool(robot_status['power_periph']['runstop_event'])
+        if self.robot_mode()!=self.runstopped_mode and is_runstopped or self.robot_mode()==self.runstopped_mode and not is_runstopped:
+            self.runstop_the_robot(runstopped=is_runstopped,just_change_mode=True)
+        return self.robot_mode()==self.runstopped_mode
+                                      
+    def get_joint_state(self, robot_status, status_time) -> JointState:
         joint_state = JointState()
-        joint_state.header.stamp = current_time
+        joint_state.header.stamp = status_time
 
-        joint_state_diagnostics = DiagnosticArray()
-        joint_state_diagnostics.header.stamp = current_time
-
-        at_limit_msg = DiagnosticStatus(name="at_limit")
-        soft_limits_msg = DiagnosticStatus(name="soft_motion_limits")
-        braking_distance_msg = DiagnosticStatus(name="braking_distance")
-        is_homed_msg = DiagnosticStatus(name="is_homed")
-        is_homing_msg = DiagnosticStatus(name="is_homing")
-        is_runstopped_msg = DiagnosticStatus(name="is_runstopped")
-        in_collision_msg = DiagnosticStatus(name="in_collision")
-
-        end_of_arm_joint_names = [j.value for j in RobotJoints.get_end_of_arm_joints() if j.value]
-
-        for cg in self.joint_trajectory_action.command_groups:
-            pos, vel, eff = cg.joint_state(robot_status)
-
-            if cg.name == "arm_joint":
-                for link in ['arm_l4_joint', 'arm_l3_joint', 'arm_l2_joint', 'arm_l1_joint']:
-                    joint_state.name.append(link)
-                    joint_state.position.append(pos/4.0)
-                    joint_state.velocity.append(vel/4.0)
-                    joint_state.effort.append(eff)
-            elif cg.name == "gripper_joint" or cg.name == f"{RobotJoints.gripper.value}_joint":
-                tool_joint_names = list(RobotJoints.gripper.tool_joints)
-                if "gripper_joint" not in tool_joint_names:
-                    tool_joint_names.append("gripper_joint")
-                for link in tool_joint_names:
-                    joint_state.name.append(link)
-                    joint_state.position.append(pos)
-                    joint_state.velocity.append(vel)
-                    joint_state.effort.append(eff)
-            elif cg.name == "translate_mobile_base":
-                for w in ['wheel_0_joint', 'wheel_1_joint', 'wheel_2_joint']:
-                    joint_state.name.append(w)
-                    joint_state.position.append(0.0)
-                    joint_state.velocity.append(0.0)
-                    joint_state.effort.append(0.0)
-            else:
-                joint_state.name.append(cg.name)
+        for joint, backend in self.joint_backends.items():
+            status = self._joint_status(robot_status, backend)
+            if status is None:
+                continue
+            effort = self._status_field(status, 'effort', 'effort_pct')
+            for name, pos, vel in self._ros_joint_states(joint, status['pos'], status['vel']):
+                joint_state.name.append(name)
                 joint_state.position.append(pos)
                 joint_state.velocity.append(vel)
-                joint_state.effort.append(eff)
+                joint_state.effort.append(effort)
 
-            if cg.name == "translate_mobile_base":
-                continue
+        # The wheels aren't command joints, but the URDF needs them; their status is in
+        # motor units, so publish zeros until that is converted (see the to-do list).
+        for name, status in robot_status['omnibase'].items():
+            if self._is_joint_status(status):
+                joint_state.name.append(f"{name}_joint")
+                joint_state.position.append(0.0)
+                joint_state.velocity.append(0.0)
+                joint_state.effort.append(0.0)
 
-            joint_status_key = cg.name.replace("_joint","")
-            if joint_status_key == "gripper":
-                joint_status_key = RobotJoints.gripper.value
+        return joint_state
 
-            if joint_status_key in end_of_arm_joint_names:
-                status_dict = robot_status["end_of_arm"][joint_status_key]
-                is_homed = bool(status_dict.get('pos_calibrated', False))
-                is_homing = bool(status_dict.get('is_homing', False))
+    def declare_node_params(self):
+        # Below this magnitude, a wrist velocity-mode command is treated as an explicit stop
+        # rather than forwarded to move_by(). Necessary because a tiny nonzero float velocity
+        # silently truncates to an integer register value of 0 in the Feetech SDK's
+        # set_goal_vel and writing 0 to that register means "no speed limit" rather than "stop"
+        self.declare_parameter("eoa_velocity_deadband", 0.005)  # rad/s -- ~6.5x the truncation threshold
+        
+
+    
+    def check_child_param(self, parameter: Parameter) -> tuple[bool,String]:
+        #ROS expects parameter callback to atomically accept or reject all changes
+        #only return true if ALL changes succeed.  Checking should not have side effects!
+        reason = None
+        found = False
+     
+        match parameter.name:
+            case "sensitivity":
+                found = True
+                if parameter.value not in self.robot.get_guarded_contact_modes():
+                    reason = f"set_guarded_contact_sensitivity: Invalid mode name: {parameter.value}"
+            case _:
+                reason=f"Parameter {parameter.name} not mutable or not found."
+        return found,reason
+    
+    def update_child_parameter(self, parameter: Parameter):
+        match parameter.name:
+            case "sensitivity":
+                self.robot.set_guarded_contact_sensitivity(parameter.value)
+
+    def handle_mode_change(self, mode):
+        pass
+
+    def handle_joy(self, joy_msg: Joy):
+        """Teleop: drive the robot from a Joy message (laid out as in
+        hello_helpers.joy_conversion) with stretch4_body's joint-space gamepad mapping, the
+        same controls as the Stretch gamepad, including the base."""
+        # The mapping commands (or stops) every joint on each message, so it takes them
+        # over from velocity commands the control loop would otherwise keep re-sending.
+        for joint in self.velocity_commands:
+            self.velocity_commands[joint] = None
+        usable, warning = check_stretch_joy(joy_msg)
+        if warning:
+            self.logger.warn(warning, throttle_duration_sec=10.0)
+        # A message that can't be read stops everything, as if nothing were pressed
+        state = unpack_joy_to_gamepad_state(joy_msg) if usable else get_default_gamepad_state()
+        self.gamepad_teleop.controller_state = state
+        ControlMapping.JOINT_SPACE.do_motion(self.teleop_robot, self.gamepad_teleop)
+
+    def set_base_velocity(self, x, y, theta, stiffness=1.0):
+        if not self._should_send_base_velocity(x, y, theta, stiffness):
+            return
+        linear_acc = self.get_parameter_or("joint_acceleration.omnibase.linear",None).value
+        angular_acc = self.get_parameter_or("joint_acceleration.omnibase.angular",None).value
+        self.robot.omnibase.set_velocity(vx_m = x,
+                                         vy_m = y,
+                                         w_r = theta,
+                                         a_m = linear_acc,
+                                         a_r = angular_acc,
+                                         stiffness = stiffness,
+                                        )
+
+    def _should_send_joint_velocity(self, joint, velocity):
+        """Whether to send velocity `velocity` to command joint `joint`: always when it moves
+        the joint, and for a stop only the first ZERO_REPEATS times after the joint was last
+        commanded to move, so a stopped joint isn't streamed stops. A joint commanded to move
+        always gets its stops, even if it's held still (e.g. against a guarded contact)."""
+        if velocity != 0.0:
+            self._zeros_sent[joint] = 0
+            return True
+        if self._zeros_sent.get(joint, 0) >= self.ZERO_REPEATS:
+            return False
+        self._zeros_sent[joint] = self._zeros_sent.get(joint, 0) + 1
+        return True
+
+    def _should_send_base_velocity(self, x, y, theta, stiffness):
+        """_should_send_joint_velocity for the base. A stop with a new stiffness counts as a
+        new command, and is sent."""
+        if (x, y, theta) != (0.0, 0.0, 0.0):
+            self._base_zeros_sent = 0
+        elif stiffness != self._base_stiffness_sent:
+            self._base_zeros_sent = 1
+        elif self._base_zeros_sent >= self.ZERO_REPEATS:
+            return False
+        else:
+            self._base_zeros_sent += 1
+        self._base_stiffness_sent = stiffness
+        return True
+
+    def set_joint_velocity(self, joint, target, a=None):
+        if a is None:
+            a = self.get_parameter_or(f"joint_acceleration.{joint}",None).value
+        self.velocity_commands[joint]={"target":(target, a),
+                                       "last_sent":self.get_clock().now()}
+        if not self._should_send_joint_velocity(joint, target):
+            return
+
+        command = JointState()
+        command.name = [joint]
+        command.position = []
+        command.velocity = [target] if target is not None else []
+        command.effort = [a] if a is not None else []
+        
+        self.command_publishers[joint].publish(command)
+        self.set_vel_functions[joint](target, a)
+
+    def set_joint_position(self, joint, target, v=None, a=None):
+        self.velocity_commands[joint] = None
+        self._zeros_sent[joint] = self.ZERO_REPEATS  # under position control: no stops needed
+        if a is None:
+            a = self.get_parameter_or(f"joint_acceleration.{joint}",None).value
+        if v is None:
+            v = self.get_parameter_or(f"joint_velocity.{joint}",None).value
+
+        command = JointState()
+        command.name = [joint]
+        command.position = [target] if target is not None else []
+        command.velocity = [v] if v is not None else []
+        command.effort = [a] if a is not None else []
+        
+        self.command_publishers[joint].publish(command)
+            
+        backend = self.joint_backends.get(joint)
+        if backend is None:
+            self.logger.warn(f"Unable to set position for unknown joint {joint}.")
+        elif joint == self.TOOL_JOINT:
+            command = self._tool_metadata.urdf_to_command(target)
+            v_r = self._tool_velocity_to_actuator(v, target) if v is not None else None
+            self.robot.end_of_arm.move_to(backend, command, v_r, a)
+        elif self._is_end_of_arm(backend):
+            self.robot.end_of_arm.move_to(backend, target, v, a)
+        else:
+            getattr(self.robot, backend).move_to(target, v_m=v, a_m=a)
+
+    def _tool_velocity_to_actuator(self, v, at_urdf):
+        """Tool speed in URDF units at URDF position `at_urdf` -> actuator speed (rad/s),
+        for move_to/move_by's v_r."""
+        return abs(self._tool_metadata.urdf_to_actuator_velocity(v, at_urdf))
+
+    def _tool_urdf_position(self):
+        """The tool's current position in URDF units, or mid-range if not known yet."""
+        pos = None
+        if self.last_known_state is not None:
+            pos = self.command_joint_pose_from_joint_state(self.TOOL_JOINT, self.last_known_state)
+        if pos is None:
+            low, high = self._tool_metadata.urdf_range
+            pos = (low + high) / 2.0
+        return pos
+
+    def _tool_actuator_to_command_delta(self, delta):
+        """Actuator displacement (rad) -> tool command units (percent on SG4, meters on PG4)."""
+        low, high = self._tool_metadata.actuator_range
+        return abs(self._tool_metadata.convert_delta(delta, "actuator", "command", (low + high) / 2.0))
+        
+    def publish_child_info(self):
+        #real robot driver doesn't have additional publishers
+        pass
+  
+
+    def stop_robot(self):
+        with self.driver_mode_lock:
+            if self.robot_mode() in self.ROUTINE_MODES.values():
+                self._routine_canceled = True
+                self.robot.routines.cancel_routine(do_push=False)
+            # Forget velocity commands, or push_robot_command re-sends them and the joints
+            # move again
+            for joint in self.velocity_commands:
+                self.velocity_commands[joint] = None
+                self._zeros_sent[joint] = self.ZERO_REPEATS
+            self._queue_stop_all_actuators()
+        self.logger.info("Received stop_the_robot service call, so commanded all actuators to stop.")
+        return True, "Stopped the robot."
+
+    def _queue_stop_all_actuators(self):
+        """Queue stop commands for the base and each homed joint; an unhomed joint can't
+        take a move_by. Caller holds driver_mode_lock."""
+        self.robot.omnibase.hard_stop()
+        for backend in self.joint_backends.values():
+            if self._is_end_of_arm(backend):
+                if self.robot.end_of_arm.is_homed(backend):
+                    self.robot.end_of_arm.hold_position(backend)
             else:
-                status_dict = robot_status[joint_status_key]
-                is_homed = bool(status_dict['motor'].get('pos_calibrated', False))
-                is_homing = bool(status_dict['motor'].get('is_homing', False))
-                is_runstopped = bool(status_dict['motor'].get('runstop_on', False))
+                subsystem = getattr(self.robot, backend)
+                if subsystem.is_homed():
+                    subsystem.move_by(0.0)
 
-            at_limit_msg.values.append(KeyValue(key=cg.name, value=f"{status_dict['at_limit']}"))
-            soft_limits_msg.values.append(KeyValue(key=cg.name, value=f"{status_dict['soft_motion_limits']}"))
-            braking_distance_msg.values.append(KeyValue(key=cg.name, value=f"{status_dict['braking_distance']}"))
-            is_homed_msg.values.append(KeyValue(key=cg.name, value=f"{is_homed}"))
-            is_homing_msg.values.append(KeyValue(key=cg.name, value=f"{is_homing}"))
-            is_runstopped_msg.values.append(KeyValue(key=cg.name, value=f"{is_runstopped}"))
-            in_collision_msg.values.append(KeyValue(key=cg.name, value=f"{status_dict['in_collision_stop']}"))
 
-        joint_state_diagnostics.status.append(is_runstopped_msg)
-        joint_state_diagnostics.status.append(is_homed_msg)
-        joint_state_diagnostics.status.append(is_homing_msg)
-        joint_state_diagnostics.status.append(at_limit_msg)
-        joint_state_diagnostics.status.append(soft_limits_msg)
-        joint_state_diagnostics.status.append(braking_distance_msg)
-        joint_state_diagnostics.status.append(in_collision_msg)
+    def runstop_service_callback(self, request, response):
+        self.runstop_the_robot(request.data)
+        response.success = True
+        response.message = 'is_runstopped: {0}'.format(request.data)
+        return response
 
-        self.joint_state_pub.publish(joint_state)
-        self.joint_state_diagnostics_pub.publish(joint_state_diagnostics)
+    
+    # Routines run with do_pull=False: the control loop keeps pulling status meanwhile.
+    # A routine that times out keeps running on the robot; the call just reports failure.
+    # stop_the_robot cancels a running routine (see stop_robot); the call then
+    # reports the cancel.
+    def home_robot(self):
+        (finished, _rid), canceled = self._run_own_routine('routine_robot_home', lambda: self.robot.routines.routine_robot_home(
+            do_push=False, wait_on_completion=True, timeout=60, do_pull=False), self._queue_stop_all_actuators)
+        if canceled:
+            return False, 'Homing routine canceled.'
+        return (True, 'Homed.') if finished else (False, 'Homing routine did not complete.')
 
-        # publish battery state
+    def stow_robot(self):
+        (finished, _rid), canceled = self._run_own_routine('routine_robot_stow', lambda: self.robot.routines.routine_robot_stow(
+            do_push=False, wait_on_completion=True, timeout=30, do_pull=False), self._queue_stop_all_actuators)
+        if canceled:
+            return False, 'Stowing routine canceled.'
+        return (True, 'Stowed.') if finished else (False, 'Stowing routine did not complete.')
+
+    def seat_robot(self):
+        # On a cancel, freewheel the base to clear the wheel commands left from the
+        # routine's teardown
+        (succeeded, _rid), canceled = self._run_own_routine('routine_blind_dock', lambda: self.robot.routines.routine_blind_dock(
+            do_push=False, wait_on_completion=True, do_pull=False), self.robot.omnibase.enable_freewheel_mode)
+        if canceled:
+            return False, 'Seating into dock canceled.'
+        return (True, 'Seated into dock.') if succeeded else (False, 'Seating into dock failed.')
+
+    def _run_own_routine(self, routine, run, on_cancel):
+        """Call run(), which runs stretch_body routine `routine` for one of the driver's
+        services, marking the routine as the driver's own so that get_mode doesn't also
+        follow it as one started elsewhere. Returns (run()'s result, whether stop_the_robot
+        canceled the routine). On a cancel, on_cancel() runs once run() returns: the robot
+        server drops actuator commands while a routine is active, so commands that stop the
+        robot have to be queued again after it ends."""
+        with self.driver_mode_lock:
+            self._own_routine, self._own_routine_returned = routine, False
+            self._routine_canceled = False
+        try:
+            result = run()
+        finally:
+            with self.driver_mode_lock:
+                self._own_routine_returned = True
+                canceled = self._routine_canceled
+                if canceled:
+                    on_cancel()
+        return result, canceled
+
+    def freewheel_base(self):
+        with self.driver_mode_lock:
+            self.robot.omnibase.enable_freewheel_mode()
+        return True, 'Freewheeled the robot.'
+
+    def get_tool_info(self):
+        info = {"name": self._tool_name, "is_actuated": self._tool_is_actuated,
+                "tool_joints": list(self._tool_metadata.tool_joints) if self._tool_metadata else []}
+        if self._tool_is_actuated:
+            meta = self._tool_metadata
+            info.update(urdf_range=meta.urdf_range, aperture_range=meta.aperture_range,
+                        position_tolerance=meta.position_tolerance)
+        return info
+
+    def default_joint_velocity(self):
+        return self._joint_velocities('default')
+
+    def max_joint_velocity(self):
+        velocities = self._joint_velocities('max')
+        velocities.pop("omnibase.linear", None)
+        velocities.pop("omnibase.angular", None)
+        return velocities
+
+    def _joint_velocities(self, profile):
+        """Each command joint's and the base's speed in stretch4_body motion `profile`."""
+        velocities = {}
+        for joint, backend in self.joint_backends.items():
+            if joint == self.TOOL_JOINT:
+                try:
+                    velocities[joint] = self._tool_metadata.position_independent_velocity_limit("urdf", profile)
+                except ToolConfigurationError as e:
+                    self.get_logger().warn(f"No {profile} speed for {joint}: {e}")
+                continue
+            motion = self.robot.robot_params[backend]['motion'][profile]
+            velocities[joint] = motion['vel_m'] if 'vel_m' in motion else motion['vel']
+        base = self.robot.robot_params['omnibase']['motion'][profile]
+        velocities["omnibase.linear"] = base['vel_xy_m']
+        velocities["omnibase.angular"] = base['vel_w_r']
+        return velocities
+
+    def runstop_the_robot(self, runstopped, just_change_mode=False):
+        if runstopped:
+            with self.driver_mode_lock:
+                already_runstopped = self.robot_mode() == 'runstopped'
+                if not already_runstopped:
+                    self.prerunstop_mode = copy.copy(self.robot_mode())
+            if already_runstopped:
+                return
+            self.change_mode('runstopped')
+            if not just_change_mode:
+                self.robot.power_periph.trigger_runstop()
+        else:
+            with self.driver_mode_lock:
+                already_not_runstopped = self.robot_mode() != 'runstopped'
+            if already_not_runstopped:
+                return
+            self.return_to_mode(self.prerunstop_mode)
+            if not just_change_mode:
+                self.robot.power_periph.clear_runstop()
+
+    def get_battery(self, robot_status, status_time) -> BatteryState:
         battery_state = BatteryState()
-        battery_state.header.stamp = current_time
+        battery_state.header.stamp = status_time
         battery_state.voltage = float(robot_status['power_periph']['voltage'])
         battery_state.current = float(robot_status['power_periph']['battery_current'])
         battery_state.temperature = float(robot_status['power_periph']['temp'])
@@ -829,11 +812,14 @@ class StretchDriver(Node):
             battery_state.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
 
         battery_state.present = True
-        self.battery_pub.publish(battery_state)
 
+        return battery_state
+
+                                 
+    def get_diagnostics(self, robot_status, status_time) -> DiagnosticArray:
         # publish safety layer diagnostics
         diag_msg = DiagnosticArray()
-        diag_msg.header.stamp = current_time
+        diag_msg.header.stamp = status_time
 
         safety_status = robot_status.get('safety_layer', {})
         if safety_status:
@@ -874,54 +860,112 @@ class StretchDriver(Node):
                 for k, v in sentry_data.items():
                     sm_diag.values.append(KeyValue(key=f"{sentry_name}/{k}", value=str(v)))
             diag_msg.status.append(sm_diag)
+        return diag_msg
+                              
+    def get_lease_holder(self, robot_status, status_time) -> DiagnosticStatus:
+        lease_holder_msg = DiagnosticStatus()
+        lease_holder_msg.name = self.prefix + 'server_lease_holder'
+        lease_holder_msg.level = DiagnosticStatus.OK
+        for key in ["lease_holder","lease_holder_priority","lease_expiry"]:
+            lease_holder_msg.values.append(KeyValue(key=key, value=str(robot_status['server'][key])))
+        lease_holder_msg.values.append(KeyValue(key="lease_expired", value=str(time.monotonic() > robot_status['server']['lease_expiry'])))
+        lease_holder_msg.values.append(KeyValue(key="routine_active", value=str(self.robot.routines.status['active_routine'] != 'routine_nop')))
+        return lease_holder_msg
 
-        self.diagnostics_pub.publish(diag_msg)
 
-        # ##################################################
-        # Push commands
-        self.robot.push_command()
+    def get_joint_state_diagnostics(self, robot_status, status_time) -> DiagnosticArray:
+        joint_state_diagnostics = DiagnosticArray()
+        joint_state_diagnostics.header.stamp = status_time
 
-    def parameter_callback(self, parameters: list[Parameter]) -> SetParametersResult:
-        """
-        Update the parameters that allow for dynamic updates.
-        """
-        for parameter in parameters:
-            if parameter.name == "mode":
-                self.change_mode(parameter.value)
-            if parameter.name == "sensitivity":
-                # (e.g. 'off', 'default','high_sensitivity_nav', 'high_sensitivity_manipulation')
-                if parameter.value not in self.robot.get_guarded_contact_modes():
-                    return SetParametersResult(successful=False)
-                self.sensitivity = parameter.value
-                self.robot.set_guarded_contact_sensitivity(self.sensitivity)
-                self.robot.logger.info(f'Changed to sensitivity = {self.sensitivity}')
-            if parameter.name == "action_timeout":
-                action_timeout = parameter.value
-                self.action_timeout_duration = Duration(seconds=action_timeout)
-                self.robot.logger.info(f"Changed to action timeout = {action_timeout} s")
-            if parameter.name == "velocity_timeout":
-                velocity_timeout = parameter.value
-                self.velocity_timeout_duration = Duration(seconds=velocity_timeout)
-                self.robot.logger.info(f"Changed to velocity timeout = {velocity_timeout} s")
+        at_limit_msg = DiagnosticStatus(name="at_limit")
+        soft_limits_msg = DiagnosticStatus(name="soft_motion_limits")
+        braking_distance_msg = DiagnosticStatus(name="braking_distance")
+        is_homed_msg = DiagnosticStatus(name="is_homed")
+        is_homing_msg = DiagnosticStatus(name="is_homing")
+        is_runstopped_msg = DiagnosticStatus(name="is_runstopped")
+        current_msg = DiagnosticStatus(name="current")
+        in_collision_msg = DiagnosticStatus(name="in_collision")
+        in_guarded_contact_msg = DiagnosticStatus(name="in_guarded_contact")
+        # The stepper controllers' error, stepper joints (lift, arm) only. In joint units
+        # (m) and in motor rad, the units of the stepper gains.
+        position_error_msg = DiagnosticStatus(name="position_error")
+        motor_position_error_msg = DiagnosticStatus(name="motor_position_error")
 
-        return SetParametersResult(successful=True)
 
+        robot_runstopped = bool(robot_status['power_periph']['runstop_event'])
+        for joint, backend in self.joint_backends.items():
+            status = self._joint_status(robot_status, backend)
+            if status is None:
+                continue
+            is_homed = bool(self._status_field(status, 'pos_calibrated', default=False))
+            is_homing = bool(self._status_field(status, 'is_homing', default=False))
+            # stepper joints report their own runstop; servo joints only have the robot's
+            is_runstopped = bool(self._status_field(status, 'runstop_on', default=robot_runstopped))
+            current = self._status_field(status, 'current_mA', 'current')
+
+            at_limit_msg.values.append(KeyValue(key=joint, value=f"{status['at_limit']}"))
+            soft_limits_msg.values.append(KeyValue(key=joint, value=f"{status['soft_motion_limits']}"))
+            braking_distance_msg.values.append(KeyValue(key=joint, value=f"{status['braking_distance']}"))
+            current_msg.values.append(KeyValue(key=joint, value=f"{current}"))
+            is_homed_msg.values.append(KeyValue(key=joint, value=f"{is_homed}"))
+            is_homing_msg.values.append(KeyValue(key=joint, value=f"{is_homing}"))
+            is_runstopped_msg.values.append(KeyValue(key=joint, value=f"{is_runstopped}"))
+            in_collision_msg.values.append(KeyValue(key=joint, value=f"{status['in_collision_stop']}"))
+            in_guarded_contact_msg.values.append(KeyValue(key=joint, value=f"{self.joint_in_guarded_contact(robot_status, joint)}"))
+            position_error = self._stepper_position_error(backend, status)
+            if position_error is not None:
+                position_error_msg.values.append(KeyValue(key=joint, value=f"{position_error[0]}"))
+                motor_position_error_msg.values.append(KeyValue(key=joint, value=f"{position_error[1]}"))
+        in_guarded_contact_msg.values.append(KeyValue(key="mobile_base", value=f"{self.base_in_guarded_contact(robot_status)}"))
+
+        joint_state_diagnostics.status.append(is_runstopped_msg)
+        joint_state_diagnostics.status.append(is_homed_msg)
+        joint_state_diagnostics.status.append(is_homing_msg)
+        joint_state_diagnostics.status.append(at_limit_msg)
+        joint_state_diagnostics.status.append(soft_limits_msg)
+        joint_state_diagnostics.status.append(braking_distance_msg)
+        joint_state_diagnostics.status.append(current_msg)
+        joint_state_diagnostics.status.append(in_collision_msg)
+        joint_state_diagnostics.status.append(in_guarded_contact_msg)
+        joint_state_diagnostics.status.append(position_error_msg)
+        joint_state_diagnostics.status.append(motor_position_error_msg)
+
+        return joint_state_diagnostics
+
+    def joint_in_guarded_contact(self, robot_status, joint):
+        """Whether command joint `joint` is in a guarded contact event, from stretch4_body's
+        status (None if it doesn't report one). Steppers (lift, arm) report in_guarded_event:
+        their firmware stops the motor once its current passes the contact threshold. The
+        Feetech servos (wrist, gripper) only flag stall_overload (high effort while stalled
+        for stall_max_time); nothing stops them, so they can grip things."""
+        status = self._joint_status(robot_status, self.joint_backends[joint])
+        if status is None:
+            return None
+        in_event = self._status_field(status, 'in_guarded_event')
+        if in_event is None:
+            in_event = status.get('stall_overload')
+        return None if in_event is None else bool(in_event)
+
+    def base_in_guarded_contact(self, robot_status):
+        """Whether any base wheel is in a guarded contact event."""
+        return any(bool(status.get('in_guarded_event')) for status in robot_status['omnibase'].values()
+                   if self._is_joint_status(status))
+    
 
 def main():
+    rclpy.init()
+    node = None
+    executor = MultiThreadedExecutor(num_threads=5)
     try:
-        rclpy.init()
-        executor = MultiThreadedExecutor(num_threads=5)
         node = StretchDriver()
         executor.add_node(node)
-        try:
-            executor.spin()
-        finally:
-            node.robot.stop()
-            executor.shutdown()
+        spin_until_shutdown(executor)
+    finally:
+        executor.shutdown()
+        if node is not None:
             node.destroy_node()
-    except KeyboardInterrupt:
-        pass
+        rclpy.try_shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
