@@ -247,6 +247,36 @@ class StretchLiveDriverTester(Node):
         self.joy_pub.publish(msg)
         self.joy_pub_abs.publish(msg)
 
+    def set_driver_param(self, name, value):
+        """Set a driver parameter; returns whether it was accepted."""
+        future = self.param_set_cli.call_async(SetParameters.Request(
+            parameters=[Parameter(name, value=value).to_parameter_msg()]))
+        while rclpy.ok() and not future.done():
+            time.sleep(0.1)
+        res = future.result()
+        return res is not None and res.results[0].successful
+
+    def keep_sending_velocity(self, msg, duration_s, heartbeat):
+        """Wait duration_s; with heartbeat, re-send velocity command msg every 0.1 s
+        meanwhile, as a client must for the driver's velocity_timeout not to stop the joint."""
+        if not heartbeat:
+            time.sleep(duration_s)
+            return
+        end = time.time() + duration_s
+        while time.time() < end:
+            self.publish_velocity_cmd(msg)
+            time.sleep(min(0.1, max(0.0, end - time.time())))
+
+    def run_with_velocity_timeout(self, enabled, test):
+        """Run test() with the driver's enable_velocity_timeout set to `enabled`, then
+        restore the default (enabled)."""
+        assert self.set_driver_param('enable_velocity_timeout', enabled), \
+            f"Failed to set enable_velocity_timeout to {enabled}"
+        try:
+            return test()
+        finally:
+            self.set_driver_param('enable_velocity_timeout', True)
+
     def get_joint_pose_and_vel(self, joint_name):
         """
         Calculates joint pose and velocity from the latest JointState message,
@@ -649,7 +679,21 @@ class StretchLiveDriverTester(Node):
     # 5. VELOCITY CONTROL COMMANDS & STEADY-STATE ACCURACY VERIFICATION
     # =========================================================================
     def test_joint_velocity_commands(self, interactive=False):
-        print_header("JOINT VELOCITY COMMANDS & STEADY-STATE ACCURACY VERIFICATION")
+        """Joint velocity accuracy, with the velocity timeout off: each joint is sent its
+        velocity once, and must keep moving at it until sent a zero."""
+        return self.run_with_velocity_timeout(
+            False, lambda: self._joint_velocity_commands(interactive, heartbeat=False))
+
+    def test_joint_velocity_commands_with_timeout(self, interactive=False):
+        """Joint velocity accuracy, with the velocity timeout on (the default): each joint's
+        velocity is re-sent every 0.1 s, as a client must, and it must hold that velocity."""
+        return self.run_with_velocity_timeout(
+            True, lambda: self._joint_velocity_commands(interactive, heartbeat=True))
+
+    def _joint_velocity_commands(self, interactive, heartbeat):
+        timeout_desc = "velocity timeout on, command re-sent every 0.1 s" if heartbeat \
+            else "velocity timeout off, command sent once"
+        print_header(f"JOINT VELOCITY COMMANDS & STEADY-STATE ACCURACY VERIFICATION ({timeout_desc})")
         if interactive:
             confirm = input(f"{YELLOW}Confirm: This will physically move non-gripper joints at constant speed to verify velocity. Proceed? (y/n): {RESET}").lower()
             if confirm != 'y':
@@ -760,7 +804,7 @@ class StretchLiveDriverTester(Node):
                     time.sleep(0.05)
 
             # Phase 1: Ramping & Acceleration (1.0s)
-            time.sleep(1.0)
+            self.keep_sending_velocity(js_vel, 1.0, heartbeat)
 
             # Phase 2: Steady-state measurement window (2.0s)
             # Record initial steady-state position and timestamp
@@ -775,7 +819,7 @@ class StretchLiveDriverTester(Node):
             print(f"  {'-'*10}-+-{'-'*15}-+-{'-'*15}")
             
             while time.time() - t1 < 2.0:
-                time.sleep(0.2)
+                self.keep_sending_velocity(js_vel, 0.2, heartbeat)
                 t_curr = time.time()
                 p_curr, v_pub = self.get_joint_pose_and_vel(joint)
                 
@@ -1409,18 +1453,19 @@ def interactive_menu(tester):
         print("  3. [Stowing Service] Test Stowing service (/stow_the_robot) (WARNING: moves robot!)")
         print("  4. [Runstop Service] Test Runstop safety, emergency stopping & command blocking")
         print("  5. [Joint Position] Test joint-by-joint Position Sweeps (WARNING: moves robot!)")
-        print("  6. [Joint Velocity] Test joint Velocity control & Steady-State Accuracy (WARNING: moves robot!)")
-        print("  7. [Base velocity] Test mobile base twist velocity rotation (WARNING: moves robot!)")
-        print("  8. [Joy simulation] Test Joystick Teleop transition and Joy subscriber")
-        print("  9. [Trajectory Server] Test Trajectory Server multi-circle tracing (All styles) (WARNING: moves robot!)")
-        print("  10. [Saved Poses] Test web-teleop-style saved pose & recording playback (WARNING: moves robot!)")
-        print("  11. [Posture Reset] Restore all joints to neutral/home posture")
-        print("  12. [Run All] Run all tests sequentially")
-        print("  13. Exit")
+        print("  6. [Joint Velocity] Test joint Velocity control & Steady-State Accuracy, velocity timeout off (WARNING: moves robot!)")
+        print("  7. [Joint Velocity] The same with the velocity timeout on, re-sending commands (WARNING: moves robot!)")
+        print("  8. [Base velocity] Test mobile base twist velocity rotation (WARNING: moves robot!)")
+        print("  9. [Joy simulation] Test Joystick Teleop transition and Joy subscriber")
+        print("  10. [Trajectory Server] Test Trajectory Server multi-circle tracing (All styles) (WARNING: moves robot!)")
+        print("  11. [Saved Poses] Test web-teleop-style saved pose & recording playback (WARNING: moves robot!)")
+        print("  12. [Posture Reset] Restore all joints to neutral/home posture")
+        print("  13. [Run All] Run all tests sequentially")
+        print("  14. Exit")
         print(f"{BOLD}{CYAN}{'-'*80}{RESET}")
         
         try:
-            choice = input(f"{BOLD}{YELLOW}Select option (1-13): {RESET}").strip()
+            choice = input(f"{BOLD}{YELLOW}Select option (1-14): {RESET}").strip()
             if choice == '1':
                 tester.test_parameters(interactive=True)
             elif choice == '2':
@@ -1434,22 +1479,24 @@ def interactive_menu(tester):
             elif choice == '6':
                 tester.test_joint_velocity_commands(interactive=True)
             elif choice == '7':
-                tester.test_velocity_commands(interactive=True)
+                tester.test_joint_velocity_commands_with_timeout(interactive=True)
             elif choice == '8':
-                tester.test_joy_commands(interactive=True)
+                tester.test_velocity_commands(interactive=True)
             elif choice == '9':
-                tester.test_trajectory_server(interactive=True)
+                tester.test_joy_commands(interactive=True)
             elif choice == '10':
-                tester.test_saved_pose_playback(interactive=True)
+                tester.test_trajectory_server(interactive=True)
             elif choice == '11':
-                tester.restore_all_to_home()
+                tester.test_saved_pose_playback(interactive=True)
             elif choice == '12':
-                run_sequential_suite(tester)
+                tester.restore_all_to_home()
             elif choice == '13':
+                run_sequential_suite(tester)
+            elif choice == '14':
                 print(f"\n{BOLD}{GREEN}Exiting. Thank you!{RESET}\n")
                 break
             else:
-                print(f"{RED}Invalid option. Please input a number from 1 to 13.{RESET}")
+                print(f"{RED}Invalid option. Please input a number from 1 to 14.{RESET}")
         except KeyboardInterrupt:
             print(f"\n{YELLOW}Terminated by user.{RESET}")
             break
@@ -1471,6 +1518,7 @@ def run_sequential_suite(tester):
         tester.test_runstop_safety(interactive=False)
         tester.test_position_commands(interactive=False)
         tester.test_joint_velocity_commands(interactive=False)
+        tester.test_joint_velocity_commands_with_timeout(interactive=False)
         tester.test_velocity_commands(interactive=False)
         tester.test_joy_commands(interactive=False)
         tester.test_trajectory_server(interactive=False)

@@ -183,6 +183,9 @@ class Stretch4ROSDriver(Node, ABC):
         # Held while checking and changing the driver mode for a routine or runstop.
         self.driver_mode_lock = RLock()
 
+        # When each joint moving under velocity control was last sent a velocity command;
+        self._velocity_command_times = {}
+
         # Callback groups
         self.main_group = ReentrantCallbackGroup()
         self.mutex_group = MutuallyExclusiveCallbackGroup()
@@ -233,8 +236,10 @@ class Stretch4ROSDriver(Node, ABC):
         self._apply_launch_action_timeout()
         
         velocity_timeout = self.get_parameter('velocity_timeout').value
-        #self.velocity_timeout_duration = Duration(seconds=velocity_timeout)
-        self.logger.info(f"velocity timeout = {velocity_timeout} s")
+        self.velocity_timeout_duration = Duration(seconds=velocity_timeout)
+        self.velocity_timeout_enabled = self.get_parameter('enable_velocity_timeout').value
+        self.logger.info(f"velocity timeout = {velocity_timeout} s "
+                         f"({'enabled' if self.velocity_timeout_enabled else 'disabled'})")
         
         self.add_on_set_parameters_callback(self.check_parameter_callback)
         self.add_post_set_parameters_callback(self.parameter_update_callback)
@@ -306,7 +311,13 @@ class Stretch4ROSDriver(Node, ABC):
         ))
         self.declare_parameter('velocity_timeout', 0.5, ParameterDescriptor(
             type=ParameterType.PARAMETER_DOUBLE,
-            description='Default timeout (sec) for velocity control',
+            description='Default timeout (sec) enforced when enable_velocity_timeout is true: a joint '
+                        'that gets no velocity command for this long is stopped.',
+        ))
+        self.declare_parameter('enable_velocity_timeout', True, ParameterDescriptor(
+            type=ParameterType.PARAMETER_BOOL,
+            description='Enforce velocity_timeout (default true). If false, a joint keeps its '
+                        'last commanded velocity until told otherwise.',
         ))
         
         self.declare_parameter('control_loop_rate', 100, ParameterDescriptor(
@@ -690,7 +701,11 @@ class Stretch4ROSDriver(Node, ABC):
                 self._subscribe_puppet_topic(parameter.name, parameter.value)
             case "velocity_timeout":
                 velocity_timeout = parameter.value
+                self.velocity_timeout_duration = Duration(seconds=velocity_timeout)
                 self.logger.info(f"Changed to velocity timeout = {velocity_timeout} s")
+            case "enable_velocity_timeout":
+                self.velocity_timeout_enabled = parameter.value
+                self.logger.info(f"velocity timeout {'enabled' if parameter.value else 'disabled'}")
             case "action_timeout":
                 self._set_trajectory_timeout(parameter.value)
             case n if n in [f"joint_mode.{joint}" for joint in self.command_joints]:
@@ -700,6 +715,8 @@ class Stretch4ROSDriver(Node, ABC):
         prev_mode = self.last_joint_mode.get(joint, "position")
         if prev_mode == mode:
             return
+
+        self._velocity_command_times.pop(joint, None)
         
         # 1. Handle incoming 'settling' mode
         if mode == "settling":
@@ -822,6 +839,10 @@ class Stretch4ROSDriver(Node, ABC):
                 found = True
                 if parameter.value < 0.0:
                     reason = "velocity_timeout cannot be less than 0.0."
+            case "enable_velocity_timeout":
+                found = True
+                if not isinstance(parameter.value, bool):
+                    reason = "enable_velocity_timeout must be a boolean."
             case "position_tolerance":
                 found = True
                 if parameter.value < 0.0:
@@ -1003,6 +1024,10 @@ class Stretch4ROSDriver(Node, ABC):
                     goal = float(np.clip(goal, -vel_limit, vel_limit))
                 self.set_joint_velocity(joint_name, goal, a = a)
                 succeeded = True
+                if goal != 0.0:
+                    self._velocity_command_times[joint_name] = self.get_clock().now()
+                else:
+                    self._velocity_command_times.pop(joint_name, None)
                     
         return succeeded
         
@@ -1034,6 +1059,7 @@ class Stretch4ROSDriver(Node, ABC):
                     )
                 else:
                     self.last_position_target[joint_name]=goal
+                    self._velocity_command_times.pop(joint_name, None)
                     self.set_joint_position(joint_name, goal, v=v, a=a)
                     succeeded = True
             else:
@@ -1271,6 +1297,7 @@ class Stretch4ROSDriver(Node, ABC):
         (stop_robot), then publish stop_the_robot_event."""
         for server in self.trajectory_servers:
             server.stop_goal()
+        self._velocity_command_times.clear()
         response.success, response.message = self.stop_robot()
         self.stop_event_pub.publish(Empty())
         return response
@@ -1431,7 +1458,23 @@ class Stretch4ROSDriver(Node, ABC):
                 self.logger.warn(f"Function {msg_cb.__name__} for unlatched publisher returned None; skipping publishing. (This warning is throttled to appear at most every 2s)", throttle_duration_sec=2)
         
         self.publish_child_info()
+        self._stop_timed_out_velocities()
         self.push_robot_command()
+
+    def _stop_timed_out_velocities(self):
+        """Stop each joint whose last velocity command (from joint_velocity_cmd, a
+        trajectory or puppet mode) is older than velocity_timeout. Off if 
+        enable_velocity_timeout is false."""
+        if not self._velocity_command_times or not self.velocity_timeout_enabled:
+            return
+        now = self.get_clock().now()
+        for joint, received in list(self._velocity_command_times.items()):
+            if now - received <= self.velocity_timeout_duration:
+                continue
+            self._velocity_command_times.pop(joint, None)
+            self.logger.warn(f"No velocity command for {joint} in velocity_timeout "
+                             f"({self.velocity_timeout_duration.nanoseconds / 1e9} s); stopping it.")
+            self.set_joint_velocity(joint, 0.0)
 
 
     @abstractmethod
