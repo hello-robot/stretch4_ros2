@@ -2,6 +2,8 @@ import contextlib
 import unittest.mock as mock
 from collections.abc import Callable, Iterator
 
+from rclpy.duration import Duration
+from rclpy.parameter import Parameter
 from std_srvs.srv import Trigger
 from stretch4_body.core.robot_params import RobotParams
 from stretch_core.stretch_driver import StretchDriver
@@ -196,3 +198,53 @@ def test_cancel_does_not_carry_over_to_next_routine() -> None:
 
         assert response.success
         assert response.message == 'Stowed.'
+
+
+def _send_lift_velocity_then_go_quiet(driver: StretchDriver, quiet_s: float) -> None:
+    """Send the lift one velocity command, as `ros2 topic pub --once` would, then make it
+    `quiet_s` seconds old."""
+    driver.set_parameters([Parameter('joint_mode.lift_joint', Parameter.Type.STRING, 'velocity')])
+    assert driver.check_and_set_vel('lift_joint', 0.02)
+    driver._velocity_command_times['lift_joint'] = driver.get_clock().now() - Duration(seconds=quiet_s)
+
+
+def _last_lift_velocity(robot: mock.MagicMock) -> float:
+    """The velocity of the latest lift.set_velocity call."""
+    return robot.lift.set_velocity.call_args.args[0]
+
+
+def test_velocity_timeout_stops_joint_after_client_goes_quiet() -> None:
+    """A joint whose last velocity command is older than velocity_timeout is stopped, and stays stopped."""
+    with _mock_driver() as (driver, robot):
+        _send_lift_velocity_then_go_quiet(driver, quiet_s=1.0)  # velocity_timeout defaults to 0.5 s
+
+        driver._stop_timed_out_velocities()
+
+        assert _last_lift_velocity(robot) == 0.0
+        # The control loop's re-sends now repeat the stop, not the old velocity
+        robot.lift.set_velocity.reset_mock()
+        driver.velocity_commands['lift_joint']['last_sent'] -= Duration(seconds=1.0)
+        driver.push_robot_command()
+        assert all(c.args[0] == 0.0 for c in robot.lift.set_velocity.call_args_list)
+
+
+def test_velocity_timeout_keeps_recent_command() -> None:
+    """A velocity command younger than velocity_timeout keeps the joint moving."""
+    with _mock_driver() as (driver, robot):
+        _send_lift_velocity_then_go_quiet(driver, quiet_s=0.1)
+
+        driver._stop_timed_out_velocities()
+
+        assert _last_lift_velocity(robot) == 0.02
+        assert 'lift_joint' in driver._velocity_command_times
+
+
+def test_velocity_timeout_can_be_disabled() -> None:
+    """With enable_velocity_timeout false, a joint keeps its last velocity however old."""
+    with _mock_driver() as (driver, robot):
+        driver.set_parameters([Parameter('enable_velocity_timeout', Parameter.Type.BOOL, False)])
+        _send_lift_velocity_then_go_quiet(driver, quiet_s=10.0)
+
+        driver._stop_timed_out_velocities()
+
+        assert _last_lift_velocity(robot) == 0.02

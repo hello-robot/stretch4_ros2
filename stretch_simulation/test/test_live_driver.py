@@ -119,6 +119,27 @@ class StretchLiveDriverTester(Node):
         rclpy.spin_until_future_complete(self, future)
         return future.result().results[0]
 
+    def keep_sending_velocity(self, msg, duration_s, heartbeat):
+        """Sleep duration_s (sim time); with heartbeat, re-send velocity command msg every
+        0.1 s meanwhile, as a client must for the driver's velocity_timeout not to stop the joint."""
+        if not heartbeat:
+            self.ros_sleep(duration_s)
+            return
+        start = self.get_clock().now()
+        while (self.get_clock().now() - start).nanoseconds * 1e-9 < duration_s:
+            self.velocity_cmd_pub.publish(msg)
+            self.ros_sleep(0.1)
+
+    def run_with_velocity_timeout(self, enabled, test):
+        """Run test() with the driver's enable_velocity_timeout set to `enabled`, then
+        restore the default (enabled)."""
+        assert self.set_param("enable_velocity_timeout", enabled).successful, \
+            f"Failed to set enable_velocity_timeout to {enabled}"
+        try:
+            return test()
+        finally:
+            self.set_param("enable_velocity_timeout", True)
+
     def call_trigger(self, client):
         future = client.call_async(Trigger.Request())
         rclpy.spin_until_future_complete(self, future)
@@ -438,10 +459,10 @@ class StretchLiveDriverTester(Node):
         print(f"{GREEN}✓ Base complex driving maneuver and deceleration halt completed successfully!{RESET}")
 
     # =========================================================================
-    # 4b. JOINT VELOCITY COMMANDS
+    # 5. JOINT VELOCITY COMMANDS
     # =========================================================================
     def test_joint_velocity_commands(self):
-        print_header("4b. SUBSCRIBER: JOINT VELOCITY COMMANDS (/joint_velocity_cmd)")
+        print_header("5. SUBSCRIBER: JOINT VELOCITY COMMANDS (/joint_velocity_cmd)")
         print_robot_behavior("The simulated robot's joints should move via velocity commands, then halt.")
 
         # Ensure we have joint states
@@ -526,10 +547,57 @@ class StretchLiveDriverTester(Node):
             self.ros_sleep(0.5)
 
     # =========================================================================
-    # 5. JOYSTICK TELEOP COMMANDS
+    # 6. VELOCITY TIMEOUT
+    # =========================================================================
+    def test_velocity_timeout(self):
+        print_header("6. VELOCITY TIMEOUT (velocity_timeout, enable_velocity_timeout)")
+        print_robot_behavior("The lift should rise briefly and stop after one velocity command, "
+                             "then, with the timeout off, keep rising until told to stop.")
+
+        self.wait_for_joint_state()
+        timeout_s = self.get_params(["velocity_timeout"])[0]
+        up = JointState(name=["lift_joint"], velocity=[0.02])
+
+        def lift_pos():
+            js = self.latest_joint_state
+            return js.position[js.name.index("lift_joint")]
+
+        def travel_between(start_s, end_s):
+            """Sleep start_s, then return how far the lift moves (m) by end_s."""
+            self.ros_sleep(start_s)
+            start = lift_pos()
+            self.ros_sleep(end_s - start_s)
+            return lift_pos() - start
+
+        try:
+            assert self.set_param("joint_mode.lift_joint", "velocity").successful, \
+                "Failed to put the lift in velocity mode"
+
+            # 1. Timeout on (the default): one command, then silence (a client that crashed
+            # or lost Wi-Fi), and the lift stops
+            assert self.set_param("enable_velocity_timeout", True).successful
+            self.velocity_cmd_pub.publish(up)
+            travel = travel_between(timeout_s + 0.7, timeout_s + 1.7)
+            assert abs(travel) < 0.003, \
+                f"Lift still moving {timeout_s + 0.7:.1f} s after its only velocity command (moved {travel:.4f} m)"
+            print(f"{GREEN}✓ Lift stopped after velocity_timeout ({timeout_s} s){RESET}")
+
+            # 2. Timeout off: the same single command keeps the lift moving
+            assert self.set_param("enable_velocity_timeout", False).successful
+            self.velocity_cmd_pub.publish(up)
+            travel = travel_between(timeout_s + 0.7, timeout_s + 1.2)
+            assert travel > 0.003, f"Lift stopped with enable_velocity_timeout false (moved {travel:.4f} m)"
+            print(f"{GREEN}✓ Lift kept moving with enable_velocity_timeout false{RESET}")
+        finally:
+            self.velocity_cmd_pub.publish(JointState(name=["lift_joint"], velocity=[0.0]))
+            self.set_param("enable_velocity_timeout", True)
+            self.set_param("joint_mode.lift_joint", "position")
+
+    # =========================================================================
+    # 7. JOYSTICK TELEOP COMMANDS
     # =========================================================================
     def test_joy_commands(self):
-        print_header("5. SUBSCRIBER: JOYSTICK CALLBACK (/joy)")
+        print_header("7. SUBSCRIBER: JOYSTICK CALLBACK (/joy)")
         print_robot_behavior("The robot lift joint should move upward due to virtual button presses, then halt.")
 
         # First, set mode to teleop
@@ -577,10 +645,10 @@ class StretchLiveDriverTester(Node):
             print(f"{GREEN}✓ Mode restored to active.{RESET}")
 
     # =========================================================================
-    # 6. SAFETY RUNSTOP SERVICE
+    # 8. SAFETY RUNSTOP SERVICE
     # =========================================================================
     def test_runstop_safety(self):
-        print_header("6. SAFETY RUNSTOP SERVICE (/runstop)")
+        print_header("8. SAFETY RUNSTOP SERVICE (/runstop)")
         print_robot_behavior("1. The robot enters runstopped mode. All movement commands will be completely blocked.\n"
                             "  2. We attempt to send a position command to the lift. The robot must NOT move at all.\n"
                             "  3. We release the runstop, and the robot resumes normal active operations.")
@@ -632,7 +700,7 @@ class StretchLiveDriverTester(Node):
         assert future.result().success, f"Failed to {action} the runstop!"
 
     def test_trajectory_action(self):
-        print_header("7. FOLLOW_JOINT_TRAJECTORY ACTION SERVER INTERFACE")
+        print_header("9. FOLLOW_JOINT_TRAJECTORY ACTION SERVER INTERFACE")
         print_robot_behavior("The robot should execute a trajectory with its lift joint in various modes, and handle preemption.")
 
         # Create action client
@@ -910,7 +978,7 @@ class StretchLiveDriverTester(Node):
         self.ros_sleep(1.0)
 
     def test_trajectory_diagnostics(self):
-        print_header("8. TRAJECTORY AND JOINT POSITION DIAGNOSTICS")
+        print_header("10. TRAJECTORY AND JOINT POSITION DIAGNOSTICS")
         print_robot_behavior("Diagnosing control discrepancies between commanded goals and actual physical positions on both publishers and action server.")
 
         results = []
@@ -1060,7 +1128,7 @@ class StretchLiveDriverTester(Node):
         print(f"{BOLD}{GREEN}{'='*80}{RESET}")
 
     def test_imu_and_sensors(self):
-        print_header("9. IMU AND SENSORS TELEMETRY")
+        print_header("11. IMU AND SENSORS TELEMETRY")
         print_robot_behavior("Subscribing to /imu_mobile_base and asserting valid orientation quaternion and angular velocity.")
 
         imu_received = []
@@ -1092,7 +1160,17 @@ class StretchLiveDriverTester(Node):
         print(f"{GREEN}✓ Successfully verified IMU orientation is a valid unit quaternion!{RESET}")
 
     def test_stop_the_robot_service(self):
-        print_header("10. STOP THE ROBOT SERVICE")
+        """stop_the_robot, with the velocity timeout off: the lift is sent its velocity once."""
+        return self.run_with_velocity_timeout(False, lambda: self._stop_the_robot_service(heartbeat=False))
+
+    def test_stop_the_robot_service_with_timeout(self):
+        """stop_the_robot, with the velocity timeout on (the default): the lift's velocity is
+        re-sent every 0.1 s until the stop, as a client must."""
+        return self.run_with_velocity_timeout(True, lambda: self._stop_the_robot_service(heartbeat=True))
+
+    def _stop_the_robot_service(self, heartbeat):
+        timeout_desc = "velocity timeout on, command re-sent" if heartbeat else "velocity timeout off, command sent once"
+        print_header(f"12. STOP THE ROBOT SERVICE ({timeout_desc})")
         print_robot_behavior("1. Command the lift to move up.\n"
                             "2. Call /stop_the_robot service.\n"
                             "3. Assert service returns success and robot halts.")
@@ -1112,7 +1190,7 @@ class StretchLiveDriverTester(Node):
         js_vel.name = ["lift_joint"]
         js_vel.velocity = [0.1]
         self.velocity_cmd_pub.publish(js_vel)
-        self.ros_sleep(1.0) # Let it move a bit
+        self.keep_sending_velocity(js_vel, 1.0, heartbeat) # Let it move a bit
 
         # Call stop_the_robot
         req = Trigger.Request()
@@ -1132,7 +1210,7 @@ class StretchLiveDriverTester(Node):
             print(f"{GREEN}✓ Successfully verified lift joint has stopped!{RESET}")
 
     def test_diagnostics_and_battery(self):
-        print_header("11. SYSTEM DIAGNOSTICS & BATTERY TELEMETRY")
+        print_header("13. SYSTEM DIAGNOSTICS & BATTERY TELEMETRY")
         print_robot_behavior("1. Subscribe to /battery, /diagnostics, joint_states_diagnostics, and server_lease_holder.\n"
                             "2. Wait for messages on all topics and assert valid contents.")
 
@@ -1194,10 +1272,10 @@ class StretchLiveDriverTester(Node):
         print(f"{GREEN}✓ Successfully verified server_lease_holder diagnostics name: {lease_msg.name}{RESET}")
 
     # =========================================================================
-    # 12. JAZZY PARITY: tool/velocity params, docking & freewheel services, cmd_vel_stiff
+    # 14. JAZZY PARITY: tool/velocity params, docking & freewheel services, cmd_vel_stiff
     # =========================================================================
     def test_jazzy_parity(self):
-        print_header("12. JAZZY PARITY INTERFACES")
+        print_header("14. JAZZY PARITY INTERFACES")
         self.ros_sleep(1.0)
         self.wait_for_joint_state()
 
@@ -1326,17 +1404,19 @@ class StretchLiveDriverTester(Node):
 
 ALL_TESTS = [
     "test_parameters", "test_homing_and_stowing", "test_position_commands",
-    "test_velocity_commands", "test_joint_velocity_commands", "test_runstop_safety",
+    "test_velocity_commands", "test_joint_velocity_commands", "test_velocity_timeout",
+    "test_runstop_safety",
     "test_joy_commands", "test_trajectory_action", "test_trajectory_diagnostics",
-    "test_imu_and_sensors", "test_stop_the_robot_service", "test_diagnostics_and_battery",
-    "test_jazzy_parity",
+    "test_imu_and_sensors", "test_stop_the_robot_service", "test_stop_the_robot_service_with_timeout",
+    "test_diagnostics_and_battery", "test_jazzy_parity",
 ]
 
 
-# What runs with no option: the trajectory, sensor and diagnostics tests (phases 7-11)
+# What runs with no option: the trajectory, sensor and diagnostics tests (phases 9-13)
 DEFAULT_TESTS = [
     "test_trajectory_action", "test_trajectory_diagnostics", "test_imu_and_sensors",
-    "test_stop_the_robot_service", "test_diagnostics_and_battery",
+    "test_stop_the_robot_service", "test_stop_the_robot_service_with_timeout",
+    "test_diagnostics_and_battery",
 ]
 
 

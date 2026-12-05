@@ -62,7 +62,8 @@ Joint parameters use the command joint names: `lift_joint`, `arm_joint`, `wrist_
 | `trajectory_server.*` | | The `follow_joint_trajectory` server's settings, e.g. `timeout` and the per-joint `trajectory_tolerance.<joint>` (for `gripper_joint`, the tool's `position_tolerance`). |
 | `action_timeout` | double | Kept for launch files written for the old driver: if set (at launch or later), it sets `trajectory_server.timeout`. The navigation launch sets 30. |
 | `broadcast_odom_tf` | bool | Broadcast the wheel-odometry TF. Read-only. |
-| `velocity_timeout` | double | Timeout for velocity commands, seconds. |
+| `velocity_timeout` | double | Deafult timeout (s, default 0.5) enforced when `enable_velocity_timeout` is true: a joint with no velocity command for this long is stopped. |
+| `enable_velocity_timeout` | bool | Enforce `velocity_timeout` (default `true`). If false, a joint keeps its last velocity until told otherwise. |
 | `command_namespace` | string | Namespace of the command topics (`''` = the node's own). Read-only. |
 
 #### Tool info

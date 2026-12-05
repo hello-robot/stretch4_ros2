@@ -6,6 +6,7 @@ from common.client_nodes.param_client import ParamClient
 from common.launch_descriptions import stretch_driver_ld
 from geometry_msgs.msg import Twist
 import pytest
+from sensor_msgs.msg import JointState
 
 
 @pytest.fixture
@@ -110,3 +111,62 @@ def test_diagnostic_topic_reception(subscriber_node):
     names = [s.name for s in diag_msg.status]
     assert 'safety_layer/safe_motion_manager' in names, "Missing safe_motion_manager diagnostics"
     assert 'safety_layer/sentry_manager' in names, "Missing sentry_manager diagnostics"
+
+
+LIFT_TEST_VELOCITY = 0.02  # m/s; a few cm of lift travel over the whole test
+
+
+def lift_position(subscriber_node: MockSubscriberNode) -> float:
+    """The lift's latest position (m) from /joint_states."""
+    assert subscriber_node.wait_for_message('joint_states', timeout=2.0), "Failed to receive joint_states"
+    msg = subscriber_node.latest_msgs['joint_states']
+    return msg.position[msg.name.index('lift_joint')]
+
+
+def lift_travel_between(subscriber_node: MockSubscriberNode, start_s: float, end_s: float) -> float:
+    """Sleep until ``start_s`` after now, then return how far the lift moved (m) up to ``end_s``."""
+    time.sleep(start_s)
+    start = lift_position(subscriber_node)
+    time.sleep(end_s - start_s)
+    return lift_position(subscriber_node) - start
+
+
+@pytest.mark.launch(fixture=stretch_driver_ld)
+def test_velocity_timeout(
+    require_homed_robot: None,
+    subscriber_node: MockSubscriberNode,
+    param_client: ParamClient,
+) -> None:
+    """
+    Test that a single /joint_velocity_cmd stops the joint after velocity_timeout, and that with
+    enable_velocity_timeout false the joint keeps moving.
+
+    Args:
+        require_homed_robot: Fixture ensuring the robot is homed before motion tests.
+        subscriber_node: Mock subscriber node fixture.
+        param_client: Parameter client node fixture.
+    """
+    node = param_client
+    pub = node.create_publisher(JointState, '/joint_velocity_cmd', 10)
+    up = JointState(name=['lift_joint'], velocity=[LIFT_TEST_VELOCITY])
+    timeout_s = node.get_parameters(['velocity_timeout'])['velocity_timeout']
+
+    try:
+        assert node.set_parameter('joint_mode.lift_joint', 'velocity'), "Failed to put the lift in velocity mode"
+        time.sleep(1.0)  # let the publisher connect, so the one message isn't lost
+
+        # 1. Timeout on (the default): one command, then silence, and the lift stops
+        assert node.set_parameter('enable_velocity_timeout', True)
+        pub.publish(up)
+        travel = lift_travel_between(subscriber_node, timeout_s + 0.7, timeout_s + 1.7)
+        assert abs(travel) < 0.003, f"Lift still moving {timeout_s + 0.7:.1f} s after its only velocity command (moved {travel:.4f} m)"
+
+        # 2. Timeout off: the same single command keeps the lift moving
+        assert node.set_parameter('enable_velocity_timeout', False)
+        pub.publish(up)
+        travel = lift_travel_between(subscriber_node, timeout_s + 0.7, timeout_s + 1.2)
+        assert travel > 0.003, f"Lift stopped with enable_velocity_timeout false (moved {travel:.4f} m)"
+    finally:
+        pub.publish(JointState(name=['lift_joint'], velocity=[0.0]))
+        node.set_parameter('enable_velocity_timeout', True)
+        node.set_parameter('joint_mode.lift_joint', 'position')
