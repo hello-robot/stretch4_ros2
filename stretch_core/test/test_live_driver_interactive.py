@@ -84,9 +84,12 @@ class StretchLiveDriverTester(Node):
             "wrist_yaw_joint": 0.0,
             "wrist_pitch_joint": 0.5,
             "wrist_roll_joint": 0.0,
-            # one finger's URDF value (SG4: 0 closed .. ~0.42 open)
+            # one finger's URDF value; replaced with mid-range by load_gripper_range once
+            # the driver reports the attached tool's range (SG4 ~0..0.42 rad, PG4 0..0.0385 m)
             "gripper_joint": 0.2
         }
+        # (closed, open) of gripper_joint in URDF units; see load_gripper_range
+        self.gripper_range = (0.0, 0.42)
 
         # Setup subscribers with relative and absolute fallbacks to handle namespaces gracefully
         self.js_sub = self.create_subscription(JointState, 'joint_states', self.joint_state_cb, 10)
@@ -256,6 +259,37 @@ class StretchLiveDriverTester(Node):
         res = future.result()
         return res is not None and res.results[0].successful
 
+    def load_gripper_range(self):
+        """Read the attached tool's gripper_joint range (tool_info.urdf_range, (closed, open))
+        from the driver, and home the gripper at mid-range. Tools differ by an order of
+        magnitude (SG4 ~0.42 rad, PG4 0.0385 m), so gripper targets, speeds and tolerances
+        are all taken as fractions of this range."""
+        future = self.param_get_cli.call_async(GetParameters.Request(names=["tool_info.urdf_range"]))
+        while rclpy.ok() and not future.done():
+            time.sleep(0.1)
+        res = future.result()
+        value = res.values[0] if res is not None and res.values else None
+        if value is not None and value.type == ParameterType.PARAMETER_DOUBLE_ARRAY \
+                and len(value.double_array_value) == 2:
+            self.gripper_range = tuple(value.double_array_value)
+            print(f"{GREEN}✓ gripper_joint range (closed, open): "
+                  f"({self.gripper_range[0]:.4f}, {self.gripper_range[1]:.4f}){RESET}")
+        else:
+            print(f"{YELLOW}Driver reports no tool_info.urdf_range; assuming gripper_joint range "
+                  f"{self.gripper_range}.{RESET}")
+        self.HOME_POSITIONS["gripper_joint"] = self.gripper_at(0.5)
+
+    def gripper_at(self, fraction):
+        """gripper_joint position `fraction` of the way from closed (0) to open (1)."""
+        closed, opened = self.gripper_range
+        return closed + fraction * (opened - closed)
+
+    def position_tolerance(self, joint):
+        """How close counts as reached: 0.02 m/rad, or for the gripper 5% of its range."""
+        if joint == "gripper_joint":
+            return 0.05 * abs(self.gripper_range[1] - self.gripper_range[0])
+        return 0.02
+
     def keep_sending_velocity(self, msg, duration_s, heartbeat):
         """Wait duration_s; with heartbeat, re-send velocity command msg every 0.1 s
         meanwhile, as a client must for the driver's velocity_timeout not to stop the joint."""
@@ -313,8 +347,11 @@ class StretchLiveDriverTester(Node):
 
     def restore_joint_to_home(self, joint):
         """Restores a given joint to its calibrated/home position."""
-        target = self.HOME_POSITIONS.get(joint, 0.0)
-        print(f"{YELLOW}Restoring {joint} to home position {target:.4f}...{RESET}")
+        self.move_joint_to(joint, self.HOME_POSITIONS.get(joint, 0.0), "home position ")
+
+    def move_joint_to(self, joint, target, label=""):
+        """Command joint to target and wait up to 5 s for it to settle there."""
+        print(f"{YELLOW}Moving {joint} to {label}{target:.4f}...{RESET}")
         
         js = JointState()
         js.name = [joint]
@@ -330,7 +367,7 @@ class StretchLiveDriverTester(Node):
         start_time = time.time()
         while time.time() - start_time < 5.0:
             pos, _ = self.get_joint_pose_and_vel(joint)
-            if pos is not None and abs(pos - target) < 0.02:
+            if pos is not None and abs(pos - target) < self.position_tolerance(joint):
                 break
             time.sleep(0.1)
         time.sleep(0.5)
@@ -366,7 +403,7 @@ class StretchLiveDriverTester(Node):
                 all_settled = True
                 for joint in group:
                     pos, _ = self.get_joint_pose_and_vel(joint)
-                    if pos is None or abs(pos - self.HOME_POSITIONS[joint]) > 0.02:
+                    if pos is None or abs(pos - self.HOME_POSITIONS[joint]) > self.position_tolerance(joint):
                         all_settled = False
                         break
                 if all_settled:
@@ -631,8 +668,8 @@ class StretchLiveDriverTester(Node):
                 target = current_pos + 0.05 if current_pos < 0.15 else current_pos - 0.05
                 desc = "extends/retracts arm slightly"
             elif joint == "gripper_joint":
-                # Gripper opening translation
-                target = 0.2 if current_pos < 0.15 else 0.0
+                # Open to 75% of the range, or close to 25%, whichever is farther
+                target = self.gripper_at(0.75) if current_pos < self.gripper_at(0.5) else self.gripper_at(0.25)
                 desc = "opens/closes gripper finger joints"
             else:
                 # Wrist yaw, pitch, roll
@@ -659,7 +696,7 @@ class StretchLiveDriverTester(Node):
                 pos, _ = self.get_joint_pose_and_vel(joint)
                 if pos is not None:
                     print(f"  Current {joint} position: {pos:.4f} (target: {target:.4f})", end="\r")
-                    if abs(pos - target) < 0.02:
+                    if abs(pos - target) < self.position_tolerance(joint):
                         success = True
                         break
                 time.sleep(0.1)
@@ -772,9 +809,15 @@ class StretchLiveDriverTester(Node):
                 vel_command = -0.06 if current_pos > 0.0 else 0.06
                 desc = f"rotates {joint} joint continuously"
             elif joint == "gripper_joint":
-                # Gripper translation speed
-                vel_command = -0.05 if current_pos > 0.2 else 0.05
-                desc = "opens/closes gripper finger joints continuously"
+                # The 3 s of motion (1 s ramp + 2 s window) at 20% of the range per second
+                # covers ~60% of it, so start near closed (15%) and open toward ~75%. A fixed
+                # speed can't fit every tool: 0.05/s runs PG4 (0.0385 m) into its open limit
+                # in under a second. 20% of PG4's range is 0.0077 m/s, above the driver's
+                # eoa_velocity_deadband (0.005).
+                self.move_joint_to(joint, self.gripper_at(0.15), "velocity test start ")
+                current_pos, _ = self.get_joint_pose_and_vel(joint)
+                vel_command = 0.2 * (self.gripper_range[1] - self.gripper_range[0])
+                desc = "opens gripper finger joints continuously"
             else:
                 vel_command = 0.02
                 desc = f"moves {joint} joint continuously"
@@ -1542,6 +1585,7 @@ def main():
     if not tester.wait_for_services(timeout_s=5.0):
         rclpy.shutdown()
         sys.exit(1)
+    tester.load_gripper_range()
 
     if args.sequential:
         run_sequential_suite(tester)
