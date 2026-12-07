@@ -31,6 +31,8 @@ class MockSubscriberNode(rclpy.node.Node):
         }
         self.msg_counts = {k: 0 for k in self.events.keys()}
         self.latest_msgs = {k: None for k in self.events.keys()}
+        # Every (parent, child) frame pair seen on /tf; latest_msgs['tf'] only keeps the last message
+        self.tf_pairs = set()
 
         latching_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(BatteryState, 'battery', lambda msg: self._cb('battery', msg), 10)
@@ -40,7 +42,7 @@ class MockSubscriberNode(rclpy.node.Node):
         self.create_subscription(Bool, '/is_runstopped', lambda msg: self._cb('is_runstopped', msg), latching_qos)
         self.create_subscription(Odometry, '/wheel_odom', lambda msg: self._cb('odom', msg), 10)
         self.create_subscription(String, '/tool', lambda msg: self._cb('tool', msg), latching_qos)
-        self.create_subscription(TFMessage, '/tf', lambda msg: self._cb('tf', msg), 10)
+        self.create_subscription(TFMessage, '/tf', self._tf_cb, 10)
         self.create_subscription(DiagnosticArray, '/diagnostics', lambda msg: self._cb('diagnostics', msg), 10)
 
         # Setup background spinning
@@ -58,6 +60,10 @@ class MockSubscriberNode(rclpy.node.Node):
                 rclpy.spin_once(node, executor=executor, timeout_sec=0.1)
         except rclpy.executors.ExternalShutdownException:
             pass
+
+    def _tf_cb(self, msg):
+        self.tf_pairs.update((t.header.frame_id, t.child_frame_id) for t in msg.transforms)
+        self._cb('tf', msg)
 
     def _cb(self, key, msg):
         self.events[key].set()

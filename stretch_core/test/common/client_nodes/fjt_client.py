@@ -1,4 +1,3 @@
-import sys
 import time
 import numbers
 import threading
@@ -7,7 +6,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy
 
@@ -33,10 +32,9 @@ class FJTClient(Node):
             'follow_joint_trajectory',
             callback_group=reentrant_cb
         )
-        server_reached = self._fjt_client.wait_for_server(timeout_sec=20.0)
-        if not server_reached:
-            self.get_logger().error('Unable to connect to Stretch action server. Timeout exceeded.')
-            sys.exit()
+        if not self._fjt_client.wait_for_server(timeout_sec=20.0):
+            super().destroy_node()
+            raise RuntimeError('Timed out after 20 s waiting for the follow_joint_trajectory action server')
         self._goal_handle = None
 
         # Setup subscriptions
@@ -56,16 +54,14 @@ class FJTClient(Node):
         )
         self._spin_thread.start()
 
-        # Wait until mode is populated
+        # Wait until mode and joint states are populated
         timeout = time.time() + 10.0
         while self.mode is None or self.q_curr is None or self.q_full is None:
             if time.time() > timeout:
-                self.get_logger().error("Timeout waiting for mode or joint states in Client.__init__")
-                # Don't exit here, let the test fail with a useful attribute error or assertion later if needed,
-                # or better yet, maybe sys.exit is safer to fail fast?
-                # The existing code had sys.exit() for server connection, so we can follow pattern or just return.
-                # However, exiting might kill the test runner. Let's log error.
-                break
+                missing = [name for name, value in (('/mode', self.mode), ('joint_states', self.q_curr))
+                           if value is None]
+                self.destroy_node()
+                raise RuntimeError(f'Timed out after 10 s waiting for {" and ".join(missing)}')
             time.sleep(0.1)
 
     def destroy_node(self):
@@ -74,11 +70,24 @@ class FJTClient(Node):
         super().destroy_node()
 
     def _spinner(self, node, executor):
-        while not self._spin_thread_shutdown_flag.is_set():
-            rclpy.spin_once(node, executor=executor)
+        # Time out so the shutdown flag is seen even when no callbacks arrive (driver gone).
+        try:
+            while not self._spin_thread_shutdown_flag.is_set():
+                rclpy.spin_once(node, executor=executor, timeout_sec=0.1)
+        except ExternalShutdownException:
+            pass
 
     def _mode_callback(self, mode_string):
         self.mode = mode_string.data
+
+    def wait_for_mode(self, mode, timeout=10.0):
+        """Wait until /mode reports `mode`. Returns True if it did within `timeout` s."""
+        end = time.time() + timeout
+        while self.mode != mode:
+            if time.time() > end:
+                return False
+            time.sleep(0.05)
+        return True
 
     def _joint_state_callback(self, joint_states):
         q_curr = {}
@@ -97,9 +106,8 @@ class FJTClient(Node):
         if self.dryrun:
             return
 
-        if self.mode not in ['active', 'position', 'navigation']:
-            self.get_logger().error(f"move_to_configuration() only works in active mode (driver is in '{self.mode}' mode)")
-            return
+        if self.mode != 'active':
+            raise RuntimeError(f"move_to_configuration() only works in 'active' mode (driver is in '{self.mode}' mode)")
 
         point = JointTrajectoryPoint()
         point.time_from_start = Duration(seconds=0).to_msg()
@@ -112,12 +120,10 @@ class FJTClient(Node):
         if custom_full_goal:
             is_malformed_goal = not all([len(g) == 4 for g in q.values()])
             if is_malformed_goal:
-                self.get_logger().error(f"move_to_configuration() received malformed goal. The 'custom_full_goal' option requires tuple with 4 values (position, velocity, acceleration, contact_threshold_effort) for each joint name, but q = {q}")
-                return
+                raise ValueError(f"move_to_configuration() received malformed goal. The 'custom_full_goal' option requires tuple with 4 values (position, velocity, acceleration, contact_threshold_effort) for each joint name, but q = {q}")
             is_malformed_number = not all([isinstance(e, numbers.Real) for g in q.values() for e in g])
             if is_malformed_number:
-                self.get_logger().error(f"move_to_configuration() received malformed goal. Each value must be a real number, but q = {q}")
-                return
+                raise ValueError(f"move_to_configuration() received malformed goal. Each value must be a real number, but q = {q}")
             point.positions = [g[0] for g in q.values()]
             point.velocities = [g[1] for g in q.values()]
             point.accelerations = [g[2] for g in q.values()]
@@ -125,19 +131,16 @@ class FJTClient(Node):
         elif custom_contact_thresholds:
             is_malformed_goal = not all([len(g) == 2 for g in q.values()])
             if is_malformed_goal:
-                self.get_logger().error(f"move_to_configuration() received malformed goal. The 'custom_contact_thresholds' option requires tuple with 2 values (position, contact_threshold_effort) for each joint name, but q = {q}")
-                return
+                raise ValueError(f"move_to_configuration() received malformed goal. The 'custom_contact_thresholds' option requires tuple with 2 values (position, contact_threshold_effort) for each joint name, but q = {q}")
             is_malformed_number = not all([isinstance(e, numbers.Real) for g in q.values() for e in g])
             if is_malformed_number:
-                self.get_logger().error(f"move_to_configuration() received malformed goal. Each value must be a real number, but q = {q}")
-                return
+                raise ValueError(f"move_to_configuration() received malformed goal. Each value must be a real number, but q = {q}")
             point.positions = [g[0] for g in q.values()]
             point.effort = [g[1] for g in q.values()]
         else:
             is_malformed_number = not all([isinstance(e, numbers.Real) for e in q.values()])
             if is_malformed_number:
-                self.get_logger().error(f"move_to_configuration() received malformed goal. Each value must be a real number, but q = {q}")
-                return
+                raise ValueError(f"move_to_configuration() received malformed goal. Each value must be a real number, but q = {q}")
             point.positions = [e for e in q.values()]
 
         # send goal
