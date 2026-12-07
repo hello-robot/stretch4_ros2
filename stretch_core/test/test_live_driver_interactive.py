@@ -91,6 +91,10 @@ class StretchLiveDriverTester(Node):
         # (closed, open) of gripper_joint in URDF units; see load_gripper_range
         self.gripper_range = (0.0, 0.42)
 
+        # (test name, message) for each failure, in order; see fail() and run_test()
+        self.failures = []
+        self.current_test = None
+
         # Setup subscribers with relative and absolute fallbacks to handle namespaces gracefully
         self.js_sub = self.create_subscription(JointState, 'joint_states', self.joint_state_cb, 10)
         self.js_sub_abs = self.create_subscription(JointState, '/stretch/joint_states', self.joint_state_cb, 10)
@@ -258,6 +262,32 @@ class StretchLiveDriverTester(Node):
             time.sleep(0.1)
         res = future.result()
         return res is not None and res.results[0].successful
+
+    def fail(self, message):
+        """Print a failure and record it against the running test, for the end-of-suite summary.
+        Use this for a check that fails without stopping the test (one joint of several, say)."""
+        print(f"{RED}✗ {message}{RESET}")
+        self.failures.append((self.current_test, message))
+
+    def run_test(self, name, test):
+        """Run test(), recording an exception or a False return as a failure of test `name`
+        rather than letting it end the suite. Returns whether the test passed."""
+        self.current_test = name
+        failures_before = len(self.failures)
+        try:
+            result = test()
+            if result is False and len(self.failures) == failures_before:
+                self.fail("test returned failure (see its output above)")
+        except Exception as e:
+            self.fail(f"{type(e).__name__}: {e}")
+        finally:
+            self.current_test = None
+        n = len(self.failures) - failures_before
+        if n:
+            print(f"{RED}{BOLD}✗ {name}: FAILED ({n} failure{'s' if n > 1 else ''}){RESET}\n")
+        else:
+            print(f"{GREEN}{BOLD}✓ {name}: PASSED{RESET}\n")
+        return n == 0
 
     def load_gripper_range(self):
         """Read the attached tool's gripper_joint range (tool_info.urdf_range, (closed, open))
@@ -502,8 +532,12 @@ class StretchLiveDriverTester(Node):
         end_lift_pos, _ = self.get_joint_pose_and_vel("lift_joint")
         if end_lift_pos is not None:
             print(f"  Lift position before runstop command: {start_lift_pos:.4f}m | After: {end_lift_pos:.4f}m")
-            assert abs(end_lift_pos - start_lift_pos) < 0.01, f"{RED}SAFETY FAILURE: Robot moved {abs(end_lift_pos - start_lift_pos):.4f}m while safety runstop was active!{RESET}"
-            print(f"{GREEN}✓ Verification Successful: Robot movement was fully blocked!{RESET}")
+            # Recorded rather than asserted, so the runstop below still gets released
+            if abs(end_lift_pos - start_lift_pos) < 0.01:
+                print(f"{GREEN}✓ Verification Successful: Robot movement was fully blocked!{RESET}")
+            else:
+                self.fail(f"SAFETY FAILURE: lift moved {abs(end_lift_pos - start_lift_pos):.4f}m "
+                          f"while the runstop was active")
         else:
             print(f"{YELLOW}✓ Verification: Assuming blocked (no joint states received).{RESET}")
 
@@ -656,7 +690,7 @@ class StretchLiveDriverTester(Node):
         for joint in joints_to_test:
             current_pos, _ = self.get_joint_pose_and_vel(joint)
             if current_pos is None:
-                print(f"{RED}Skipping {joint} as current position could not be read from JointState.{RESET}")
+                self.fail(f"{joint}: skipped, current position could not be read from JointState")
                 continue
             
             # Decide on a safe, small relative movement offset based on current position
@@ -705,7 +739,7 @@ class StretchLiveDriverTester(Node):
             if success:
                 print(f"{GREEN}✓ {joint} successfully reached position {target:.4f}!{RESET}")
             else:
-                print(f"{RED}✗ Timeout: {joint} did not reach target position {target:.4f}. Current: {pos}{RESET}")
+                self.fail(f"{joint}: did not reach target position {target:.4f} within 4 s (current: {pos})")
             
             # Restore to home position immediately after testing this joint to prevent self-collision
             self.restore_joint_to_home(joint)
@@ -738,7 +772,7 @@ class StretchLiveDriverTester(Node):
                 return True
 
         if self.latest_joint_state is None:
-            print(f"{RED}No joint state telemetry available. Cannot run velocity tests.{RESET}")
+            self.fail("No joint state telemetry available; cannot run velocity tests")
             return False
 
         # Send joints to their home positions before the velocity test
@@ -794,7 +828,7 @@ class StretchLiveDriverTester(Node):
         for joint in velocity_joints:
             current_pos, _ = self.get_joint_pose_and_vel(joint)
             if current_pos is None:
-                print(f"{RED}Skipping velocity test for {joint} because position is unknown.{RESET}")
+                self.fail(f"{joint}: velocity test skipped, position unknown")
                 continue
 
             # Set safe command velocity and direction based on current joint limit margins
@@ -916,9 +950,11 @@ class StretchLiveDriverTester(Node):
                 if pct_error < 25.0:
                     print(f"{GREEN}✓ PASS: {joint} moves at close to commanded velocity!{RESET}\n")
                 else:
-                    print(f"{RED}✗ FAIL: {joint} velocity deviation exceeds 25% tolerance!{RESET}\n")
+                    self.fail(f"{joint}: measured velocity {vel_measured:+.4f} vs commanded {vel_command:+.4f} "
+                              f"({pct_error:.1f}% error, tolerance 25%)")
+                    print()
             else:
-                print(f"{RED}✗ Failed to calculate steady-state velocity (JointState telemetry missing during window){RESET}\n")
+                self.fail(f"{joint}: could not calculate steady-state velocity (JointState telemetry missing during window)")
 
             # Restore to home position immediately after testing this joint to prevent self-collision
             self.restore_joint_to_home(joint)
@@ -1018,7 +1054,7 @@ class StretchLiveDriverTester(Node):
 
         print(f"{YELLOW}Waiting for follow_joint_trajectory action server...{RESET}")
         if not self._fjt_client.wait_for_server(timeout_sec=5.0):
-            print(f"{RED}ERROR: Trajectory action server 'follow_joint_trajectory' is not available!{RESET}")
+            self.fail("Trajectory action server 'follow_joint_trajectory' is not available")
             print(f"{RED}Make sure you launched the driver properly.{RESET}")
             return False
         print(f"{GREEN}✓ Connected to follow_joint_trajectory action server!{RESET}")
@@ -1146,7 +1182,7 @@ class StretchLiveDriverTester(Node):
                     
                 goal_handle = future.result()
                 if not goal_handle.accepted:
-                    print(f"{RED}  ERROR: Trajectory mode {mode_name} ({traj_type}) was rejected by the action server!{RESET}")
+                    self.fail(f"Trajectory mode {mode_name} ({traj_type}) was rejected by the action server")
                     # Restore joint mode if needed before returning
                     if mode_name == "adaptive_velocity":
                         self.restore_joints_to_position(allowed_velocity_joints)
@@ -1166,7 +1202,8 @@ class StretchLiveDriverTester(Node):
                 if result.status == 4:
                     print(f"{GREEN}  ✓ Mode '{mode_name}' ({traj_type}) circle trace completed successfully!{RESET}")
                 else:
-                    print(f"{RED}  ERROR: Trajectory mode '{mode_name}' ({traj_type}) execution failed with status: {result.status}{RESET}")
+                    self.fail(f"Trajectory mode '{mode_name}' ({traj_type}) failed with status {result.status}: "
+                              f"{result.result.error_string}")
                     self.report_trajectory_failure(result)
                     if mode_name == "adaptive_velocity":
                         self.restore_joints_to_position(allowed_velocity_joints)
@@ -1397,7 +1434,7 @@ class StretchLiveDriverTester(Node):
             time.sleep(0.05)
         goal_handle = future.result()
         if not goal_handle.accepted:
-            print(f"{RED}  ERROR: '{label}' goal was rejected by the action server!{RESET}")
+            self.fail(f"'{label}' goal was rejected by the action server")
             return False
 
         start_time = time.time()
@@ -1409,7 +1446,7 @@ class StretchLiveDriverTester(Node):
 
         # STATUS_SUCCEEDED = 4 in action_msgs.msg.GoalStatus
         if result.status != 4:
-            print(f"{RED}  ERROR: '{label}' failed with status {result.status}{RESET}")
+            self.fail(f"'{label}' failed with status {result.status}: {result.result.error_string}")
             self.report_trajectory_failure(result)
             return False
 
@@ -1431,7 +1468,7 @@ class StretchLiveDriverTester(Node):
             reached = reached and error <= final_tolerance
 
         if not reached:
-            print(f"{RED}  ERROR: '{label}' finished but some joints are more than {final_tolerance} from the final pose.{RESET}")
+            self.fail(f"'{label}' finished but some joints are more than {final_tolerance} from the final pose")
             return False
         print(f"{GREEN}  ✓ '{label}' completed in {elapsed:.2f} s (planned {times[-1]:.2f} s){RESET}")
         return True
@@ -1449,7 +1486,7 @@ class StretchLiveDriverTester(Node):
 
         print(f"{YELLOW}Waiting for follow_joint_trajectory action server...{RESET}")
         if not self._fjt_client.wait_for_server(timeout_sec=5.0):
-            print(f"{RED}ERROR: Trajectory action server 'follow_joint_trajectory' is not available!{RESET}")
+            self.fail("Trajectory action server 'follow_joint_trajectory' is not available")
             return False
 
         # Web teleop runs these goals with every joint in position mode (it switches the driver
@@ -1510,27 +1547,27 @@ def interactive_menu(tester):
         try:
             choice = input(f"{BOLD}{YELLOW}Select option (1-14): {RESET}").strip()
             if choice == '1':
-                tester.test_parameters(interactive=True)
+                run_suite_test(tester, "test_parameters", interactive=True)
             elif choice == '2':
-                tester.test_homing_service(interactive=True)
+                run_suite_test(tester, "test_homing_service", interactive=True)
             elif choice == '3':
-                tester.test_stowing_service(interactive=True)
+                run_suite_test(tester, "test_stowing_service", interactive=True)
             elif choice == '4':
-                tester.test_runstop_safety(interactive=True)
+                run_suite_test(tester, "test_runstop_safety", interactive=True)
             elif choice == '5':
-                tester.test_position_commands(interactive=True)
+                run_suite_test(tester, "test_position_commands", interactive=True)
             elif choice == '6':
-                tester.test_joint_velocity_commands(interactive=True)
+                run_suite_test(tester, "test_joint_velocity_commands", interactive=True)
             elif choice == '7':
-                tester.test_joint_velocity_commands_with_timeout(interactive=True)
+                run_suite_test(tester, "test_joint_velocity_commands_with_timeout", interactive=True)
             elif choice == '8':
-                tester.test_velocity_commands(interactive=True)
+                run_suite_test(tester, "test_velocity_commands", interactive=True)
             elif choice == '9':
-                tester.test_joy_commands(interactive=True)
+                run_suite_test(tester, "test_joy_commands", interactive=True)
             elif choice == '10':
-                tester.test_trajectory_server(interactive=True)
+                run_suite_test(tester, "test_trajectory_server", interactive=True)
             elif choice == '11':
-                tester.test_saved_pose_playback(interactive=True)
+                run_suite_test(tester, "test_saved_pose_playback", interactive=True)
             elif choice == '12':
                 tester.restore_all_to_home()
             elif choice == '13':
@@ -1546,31 +1583,67 @@ def interactive_menu(tester):
         except Exception as e:
             print(f"{RED}Error executing test: {e}{RESET}")
 
+# The sequential suite, in order: (test method name, name shown in results)
+SUITE = [
+    ("test_parameters", "Parameters"),
+    ("test_homing_service", "Homing service"),
+    ("test_stowing_service", "Stowing service"),
+    ("test_runstop_safety", "Runstop safety"),
+    ("test_position_commands", "Joint position commands"),
+    ("test_joint_velocity_commands", "Joint velocity commands (timeout off)"),
+    ("test_joint_velocity_commands_with_timeout", "Joint velocity commands (timeout on)"),
+    ("test_velocity_commands", "Base velocity commands"),
+    ("test_joy_commands", "Joy commands"),
+    ("test_trajectory_server", "Trajectory server"),
+    ("test_saved_pose_playback", "Saved pose playback"),
+]
+SUITE_NAMES = dict(SUITE)
+
+def run_suite_test(tester, method, interactive):
+    """Run test method `method` of tester through run_test; returns whether it passed."""
+    test = getattr(tester, method)
+    return tester.run_test(SUITE_NAMES[method], lambda: test(interactive=interactive))
+
+def print_summary(tester, results):
+    """Print each test's result and every failure recorded, grouped by test."""
+    failed = [name for name, passed in results if not passed]
+    color = RED if failed else GREEN
+    print(f"\n{BOLD}{color}{'='*80}{RESET}")
+    print(f"{BOLD}{color}{'TEST SUMMARY':^80}{RESET}")
+    print(f"{BOLD}{color}{'='*80}{RESET}")
+    for name, passed in results:
+        mark = f"{GREEN}✓ PASS" if passed else f"{RED}✗ FAIL"
+        print(f"  {mark}{RESET}  {name}")
+    if failed:
+        print(f"\n{BOLD}{RED}Failures:{RESET}")
+        for name in failed:
+            print(f"  {BOLD}{name}{RESET}")
+            for test, message in tester.failures:
+                if test == name:
+                    print(f"{RED}    - {message}{RESET}")
+    print(f"\n{BOLD}{color}{len(results) - len(failed)}/{len(results)} tests passed"
+          f"{f', {len(failed)} failed' if failed else ''}.{RESET}")
+    print(f"{BOLD}{color}{'='*80}{RESET}\n")
+
 def run_sequential_suite(tester):
+    """Run every test in SUITE, carrying on past failures, then print a summary.
+    Returns whether every test passed (None if cancelled)."""
     print_header("STARTING SEQUENTIAL TEST SUITE")
     print(f"{YELLOW}Warning: This runs all integration tests sequentially. Physical motion will occur.{RESET}")
     confirm = input(f"{BOLD}{YELLOW}Are you absolutely sure you want to run all tests? (y/n): {RESET}").lower()
     if confirm != 'y':
         print(f"{YELLOW}Sequential suite cancelled.{RESET}")
-        return
+        return None
 
+    tester.failures = []
+    results = []
     try:
-        tester.test_parameters(interactive=False)
-        tester.test_homing_service(interactive=False)
-        tester.test_stowing_service(interactive=False)
-        tester.test_runstop_safety(interactive=False)
-        tester.test_position_commands(interactive=False)
-        tester.test_joint_velocity_commands(interactive=False)
-        tester.test_joint_velocity_commands_with_timeout(interactive=False)
-        tester.test_velocity_commands(interactive=False)
-        tester.test_joy_commands(interactive=False)
-        tester.test_trajectory_server(interactive=False)
-        tester.test_saved_pose_playback(interactive=False)
-        print(f"\n{BOLD}{GREEN}================================================================================{RESET}")
-        print(f"{BOLD}{GREEN}                  ALL SEQUENTIAL TESTS COMPLETED SUCCESSFULY!{RESET}")
-        print(f"{BOLD}{GREEN}================================================================================{RESET}\n")
-    except Exception as e:
-        print(f"\n{RED}{BOLD}TEST SUITE ERROR: {e}{RESET}\n")
+        for method, name in SUITE:
+            results.append((name, run_suite_test(tester, method, interactive=False)))
+    except KeyboardInterrupt:
+        print(f"\n{YELLOW}Suite interrupted by user; summarizing the tests run so far.{RESET}")
+    print_summary(tester, results)
+    return len(results) == len(SUITE) and all(passed for _, passed in results)
 
 def main():
     parser = argparse.ArgumentParser(description="Live integration test script for Stretch robot driver node.")
@@ -1587,13 +1660,15 @@ def main():
         sys.exit(1)
     tester.load_gripper_range()
 
+    passed = True
     if args.sequential:
-        run_sequential_suite(tester)
+        passed = run_sequential_suite(tester) is not False
     else:
         interactive_menu(tester)
 
     # Shutdown cleanly
     rclpy.shutdown()
+    sys.exit(0 if passed else 1)
 
 if __name__ == '__main__':
     main()
