@@ -40,6 +40,13 @@ def usb_io_stressor():
             f.seek(0)
 
 
+def stop_stressor(p):
+    """Stop a stressor process. They're forked after rclpy.init(), so they inherit rclpy's
+    SIGTERM handler, which swallows terminate(); join() would then wait forever."""
+    p.kill()
+    p.join()
+
+
 from collections.abc import Generator
 
 @pytest.fixture
@@ -61,7 +68,6 @@ def action_client(require_homed_robot: None) -> Generator[FJTClient, None, None]
 def run_trajectory_under_load(benchmark, client, mode):
     """Common logic for benchmarking a trajectory while under load."""
     def run_traj():
-        client.mode = 'position'
         q = {'lift_joint': 0.5}
         result = client.move_to_configuration(q, blocking=True)
         assert result.status == 4 # Succeeded
@@ -96,8 +102,7 @@ def test_stress_cpu_load(benchmark, action_client):
         
     finally:
         for p in processes:
-            p.terminate()
-            p.join()
+            stop_stressor(p)
 
 
 @pytest.mark.launch(fixture=stretch_driver_ld)
@@ -114,8 +119,7 @@ def test_stress_network_traffic(benchmark, action_client):
         time.sleep(1.0)
         run_trajectory_under_load(benchmark, action_client, 'network_stress')
     finally:
-        p.terminate()
-        p.join()
+        stop_stressor(p)
 
 
 @pytest.mark.launch(fixture=stretch_driver_ld)
@@ -132,8 +136,7 @@ def test_stress_usb_traffic(benchmark, action_client):
         time.sleep(1.0)
         run_trajectory_under_load(benchmark, action_client, 'usb_io_stress')
     finally:
-        p.terminate()
-        p.join()
+        stop_stressor(p)
 
 @pytest.mark.launch(fixture=stretch_driver_ld)
 def test_stress_spam_fjt(require_homed_robot: None) -> None:

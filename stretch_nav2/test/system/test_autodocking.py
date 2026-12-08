@@ -85,14 +85,14 @@ def _extend_arm_out_of_stow(client: DockClient) -> None:
     Returns:
         None.
     """
-    assert client.wait_until(lambda: client.mode == 'navigation', timeout_sec=5.0)
+    assert client.wait_until(lambda: client.mode == 'active', timeout_sec=5.0)
     assert client.move_joints({'arm_joint': 0.25}) == GoalStatus.STATUS_SUCCEEDED
 
 
 @pytest.mark.launch(fixture=autodocking_ld)
 def test_dock_cancel_during_stowing(dock_client: DockClient) -> None:
     """
-    Verify wildcard CancelGoal aborts stowing, restores navigation mode, and stops mid-stroke.
+    Verify wildcard CancelGoal aborts stowing, restores active mode, and stops mid-stroke.
 
     Args:
         dock_client: Connected DockClient fixture.
@@ -112,14 +112,14 @@ def test_dock_cancel_during_stowing(dock_client: DockClient) -> None:
     status, result = dock_client.wait_result(handle, timeout_sec=8.0)
     assert status == GoalStatus.STATUS_CANCELED
     assert result.success is False
-    assert dock_client.wait_until(lambda: dock_client.mode == 'navigation', timeout_sec=5.0)
+    assert dock_client.wait_until(lambda: dock_client.mode == 'active', timeout_sec=5.0)
     assert dock_client.arm_pos is not None and dock_client.arm_pos > 0.03
 
 
 @pytest.mark.launch(fixture=autodocking_ld)
 def test_dock_stop_during_stowing(dock_client: DockClient) -> None:
     """
-    Verify /stop_the_robot aborts stowing, restores navigation mode, and stops mid-stroke.
+    Verify /stop_the_robot aborts stowing, restores active mode, and stops mid-stroke.
 
     Args:
         dock_client: Connected DockClient fixture.
@@ -138,7 +138,7 @@ def test_dock_stop_during_stowing(dock_client: DockClient) -> None:
     status, result = dock_client.wait_result(handle, timeout_sec=8.0)
     assert status == GoalStatus.STATUS_ABORTED
     assert result.success is False
-    assert dock_client.wait_until(lambda: dock_client.mode == 'navigation', timeout_sec=5.0)
+    assert dock_client.wait_until(lambda: dock_client.mode == 'active', timeout_sec=5.0)
     assert dock_client.arm_pos is not None and dock_client.arm_pos > 0.03
 
 
@@ -170,7 +170,7 @@ def test_dock_cancel_during_servoing(dock_client: DockClient) -> None:
     assert status == GoalStatus.STATUS_CANCELED
     assert result.success is False
     dock_client.assert_base_stopped()
-    assert dock_client.mode == 'navigation'
+    assert dock_client.mode == 'active'
 
 
 @pytest.mark.launch(fixture=autodocking_ld)
@@ -197,13 +197,13 @@ def test_dock_stop_during_servoing(dock_client: DockClient) -> None:
     assert status == GoalStatus.STATUS_ABORTED
     assert result.success is False
     dock_client.assert_base_stopped()
-    assert dock_client.mode == 'navigation'
+    assert dock_client.mode == 'active'
 
 
 @pytest.mark.launch(fixture=autodocking_ld)
 def test_dock_cancel_during_blind_docking(dock_client: DockClient) -> None:
     """
-    Verify wildcard CancelGoal cancels blind docking, restores navigation mode, and stops base.
+    Verify wildcard CancelGoal cancels blind docking, restores active mode, and stops base.
 
     Args:
         dock_client: Connected DockClient fixture.
@@ -227,14 +227,14 @@ def test_dock_cancel_during_blind_docking(dock_client: DockClient) -> None:
     status, result = dock_client.wait_result(handle, timeout_sec=8.0)
     assert status == GoalStatus.STATUS_CANCELED
     assert result.success is False
-    assert dock_client.wait_until(lambda: dock_client.mode == 'navigation', timeout_sec=5.0)
+    assert dock_client.wait_until(lambda: dock_client.mode == 'active', timeout_sec=5.0)
     dock_client.assert_base_stopped()
 
 
 @pytest.mark.launch(fixture=autodocking_ld)
 def test_dock_stop_during_blind_docking(dock_client: DockClient) -> None:
     """
-    Verify /stop_the_robot aborts blind docking, restores navigation mode, and stops base.
+    Verify /stop_the_robot aborts blind docking, restores active mode, and stops base.
 
     Args:
         dock_client: Connected DockClient fixture.
@@ -260,5 +260,5 @@ def test_dock_stop_during_blind_docking(dock_client: DockClient) -> None:
     status, result = dock_client.wait_result(handle, timeout_sec=8.0)
     assert status == GoalStatus.STATUS_ABORTED
     assert result.success is False
-    assert dock_client.wait_until(lambda: dock_client.mode == 'navigation', timeout_sec=5.0)
+    assert dock_client.wait_until(lambda: dock_client.mode == 'active', timeout_sec=5.0)
     dock_client.assert_base_stopped()

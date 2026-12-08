@@ -1,10 +1,23 @@
 from collections.abc import Generator
 import time
 
+from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from common.client_nodes.fjt_client import FJTClient
 from common.client_nodes.mock_subscriber import MockSubscriberNode
 from common.launch_descriptions import stretch_driver_ld
 import pytest
+
+
+def wait_for(future, timeout=30.0):
+    """An rclpy future's result, once it has one. Future.result() itself doesn't wait:
+    it returns None while the future is pending. The client nodes spin in a background
+    thread, so polling done() is enough."""
+    end = time.time() + timeout
+    while not future.done():
+        assert time.time() < end, f"Timed out after {timeout}s waiting for {future}"
+        time.sleep(0.01)
+    return future.result()
 
 
 @pytest.fixture
@@ -89,18 +102,35 @@ def test_diagnostic_publish_rates(benchmark, subscriber_node: MockSubscriberNode
 
     benchmark(measure_diagnostic_states, subscriber_node)
     
+def far_and_near_lift_targets(action_client: FJTClient) -> tuple[float, float]:
+    """Two lift targets: one far from the lift's current position, one near it. A goal to the
+    far one is still moving after 0.1 s, so it can be preempted or canceled mid-motion."""
+    if action_client.q_curr['lift_joint'] < 0.55:
+        return 0.8, 0.3
+    return 0.3, 0.8
+
+
 @pytest.mark.launch(fixture=stretch_driver_ld)
 def test_action_preemption_latency(benchmark, action_client):
     """
-    Benchmark the time it takes to preempt a goal with a new one
+    Benchmark the time it takes to preempt a goal with a new one. The first goal must end
+    ABORTED ("Superseded by a new goal") and the second must succeed.
     """
     def preempt_goal() -> None:
-        action_client.mode = 'position'
-        future1 = action_client.move_to_configuration({'lift_joint': 0.8}, blocking=False)
+        far, near = far_and_near_lift_targets(action_client)
+        future1 = action_client.move_to_configuration({'lift_joint': far}, blocking=False)
         time.sleep(0.1)
-        future2 = action_client.move_to_configuration({'lift_joint': 0.3}, blocking=False)
-        action_client._wait_for_result(future1)
-        action_client._wait_for_result(future2)
+        future2 = action_client.move_to_configuration({'lift_joint': near}, blocking=False)
+        gh1 = wait_for(future1)
+        gh2 = wait_for(future2)
+        assert gh1.accepted and gh2.accepted, "Goal was rejected by server"
+        result1 = wait_for(gh1.get_result_async())
+        assert result1.status == GoalStatus.STATUS_ABORTED, \
+            f"First goal ended with status {result1.status}, expected ABORTED (preempted)"
+        assert result1.result.error_string == 'Superseded by a new goal', \
+            f"First goal aborted for the wrong reason: {result1.result.error_string!r}"
+        result2 = wait_for(gh2.get_result_async())
+        assert result2.status == GoalStatus.STATUS_SUCCEEDED, f"Second goal ended with status {result2.status}"
 
     benchmark(preempt_goal)
 
@@ -108,15 +138,21 @@ def test_action_preemption_latency(benchmark, action_client):
 @pytest.mark.launch(fixture=stretch_driver_ld)
 def test_action_cancel_latency(benchmark, action_client):
     """
-    Benchmark the time it takes to cancel a goal
+    Benchmark the time it takes to cancel a goal. The cancel request must be accepted and the
+    goal must end CANCELED.
     """
     def cancel_goal():
-        action_client.mode = 'position'
-        future = action_client.move_to_configuration({'lift_joint': 0.8}, blocking=False)
+        far, _ = far_and_near_lift_targets(action_client)
+        future = action_client.move_to_configuration({'lift_joint': far}, blocking=False)
+        gh = wait_for(future)
+        assert gh.accepted, "Goal was rejected by server"
         time.sleep(0.1)
-        action_client.cancel_goal()
-        gh = future.result()
-        gh.get_result_async().result()
+        cancel_response = wait_for(gh.cancel_goal_async())
+        assert cancel_response.return_code == CancelGoal.Response.ERROR_NONE, \
+            f"Cancel request refused with return code {cancel_response.return_code}"
+        result = wait_for(gh.get_result_async())
+        assert result.status == GoalStatus.STATUS_CANCELED, \
+            f"Goal ended with status {result.status}, expected CANCELED"
 
     benchmark(cancel_goal)
 
@@ -134,7 +170,6 @@ def test_action_error_threshold_closeness(benchmark, action_client: FJTClient) -
 
     def settle_to_goal() -> None:
         nonlocal round_idx
-        action_client.mode = 'position'
         target = targets[round_idx % len(targets)]
         round_idx += 1
         q = {'lift_joint': target}
