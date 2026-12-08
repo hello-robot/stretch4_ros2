@@ -248,3 +248,29 @@ def test_velocity_timeout_can_be_disabled() -> None:
         driver._stop_timed_out_velocities()
 
         assert _last_lift_velocity(robot) == 0.02
+
+
+def test_acceleration_limits_set_at_startup() -> None:
+    """The driver's startup set_parameters call fills in every joint_limit.*.acceleration
+    with stretch4_body's max acceleration; the trajectory server otherwise falls back to 12.0."""
+    with _mock_driver(end_of_arm_joints=['wrist_yaw', 'wrist_pitch', 'wrist_roll']) as (driver, robot):
+        params = robot.robot_params
+        expected = {f"joint_limit.{joint}.acceleration": driver._accel(params[backend]['motion']['max'])
+                    for joint, backend in driver.joint_backends.items()}
+        expected["joint_limit.omnibase.linear.acceleration"] = params['omnibase']['motion']['max']['accel_xy_m']
+        expected["joint_limit.omnibase.angular.acceleration"] = params['omnibase']['motion']['max']['accel_w_r']
+        assert len(expected) == 7  # lift, arm, three wrist joints, base linear and angular
+        for name, value in expected.items():
+            assert driver.get_parameter(name).value == value, name
+
+
+def test_acceleration_limit_rejects_non_positive_values() -> None:
+    """joint_limit.*.acceleration, for a joint or the base, accepts a positive value and
+    rejects zero or less."""
+    with _mock_driver() as (driver, _):
+        for name in ("joint_limit.lift_joint.acceleration", "joint_limit.omnibase.linear.acceleration"):
+            assert driver.set_parameters([Parameter(name, Parameter.Type.DOUBLE, 0.5)])[0].successful, name
+            for bad in (0.0, -1.0):
+                assert not driver.set_parameters([Parameter(name, Parameter.Type.DOUBLE, bad)])[0].successful, \
+                    f"{name} = {bad}"
+            assert driver.get_parameter(name).value == 0.5, name

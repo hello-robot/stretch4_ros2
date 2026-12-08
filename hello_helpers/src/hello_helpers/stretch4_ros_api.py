@@ -874,6 +874,10 @@ class Stretch4ROSDriver(Node, ABC):
                 found = True
                 if parameter.value is not None and parameter.value < 0.0:
                     reason = "Joint velocity limit cannot be less than 0.0."
+            case n if n in [f"joint_limit.{joint}.acceleration" for joint in [*self.command_joints, "omnibase.linear", "omnibase.angular"]]:
+                found = True
+                if parameter.value is not None and parameter.value <= 0.0:
+                    reason = "Joint acceleration limit must be greater than 0.0."
             case n if any(n.startswith(f"{server.param_prefix}.") for server in self.trajectory_servers):
                 found = True
             case n if n.startswith("joint_velocity."):
