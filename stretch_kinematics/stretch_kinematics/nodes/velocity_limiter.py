@@ -25,9 +25,9 @@ from stretch4_kinematics.state import StretchJointPositions, StretchJointVelocit
 class EndEffectoryVelocitySafetyFilterNode(Node):
     """Filter velocity commands to enforce maximum end-effector speed limits."""
 
-    def __init__(self) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         """Initialize the EndEffectoryVelocitySafetyFilterNode and declare parameters."""
-        super().__init__('ee_velocity_safety_filter')
+        super().__init__('ee_velocity_safety_filter', **kwargs)
 
         # Declare ROS Parameters
         self.declare_parameter('max_ee_speed', 0.20)  # Max absolute EE speed in m/s
@@ -39,6 +39,8 @@ class EndEffectoryVelocitySafetyFilterNode(Node):
         self.declare_parameter('input_joint_vel_topic', 'joint_vel_raw')
         self.declare_parameter('output_joint_vel_topic', 'joint_vel')
         self.declare_parameter('joint_states_topic', 'joint_states')
+        self.declare_parameter('bypass_output_cmd_vel_topic', '')
+        self.declare_parameter('bypass_collision_monitor', False)
 
         self.max_ee_speed = float(self.get_parameter('max_ee_speed').value)
         self.target_frame = str(self.get_parameter('target_frame').value)
@@ -50,6 +52,9 @@ class EndEffectoryVelocitySafetyFilterNode(Node):
         input_joint_vel_topic = str(self.get_parameter('input_joint_vel_topic').value)
         output_joint_vel_topic = str(self.get_parameter('output_joint_vel_topic').value)
         joint_states_topic = str(self.get_parameter('joint_states_topic').value)
+        bypass_output_cmd_vel_topic = str(
+            self.get_parameter('bypass_output_cmd_vel_topic').value
+        )
 
         # Instantiate kinematics model from stretch4_kinematics
         self.kinematics = ToolFrameKinematics()
@@ -86,14 +91,38 @@ class EndEffectoryVelocitySafetyFilterNode(Node):
         self.pub_cmd_vel = self.create_publisher(Twist, output_cmd_vel_topic, 10)
         self.pub_cmd_vel_nav = self.create_publisher(Twist, output_cmd_vel_nav_topic, 10)
         self.pub_joint_vel = self.create_publisher(JointJog, output_joint_vel_topic, 10)
+        self.pub_cmd_vel_bypass = (
+            self.create_publisher(Twist, bypass_output_cmd_vel_topic, 10)
+            if bypass_output_cmd_vel_topic and bypass_output_cmd_vel_topic != output_cmd_vel_topic
+            else None
+        )
 
         self.get_logger().info(
             f'EeVelocitySafetyFilterNode initialized. '
             f"max_ee_speed={self.max_ee_speed:.3f} m/s, target_frame='{self.target_frame}'. "
             f"Filtering cmd_vel: '{input_cmd_vel_topic}' -> '{output_cmd_vel_topic}', "
             f"cmd_vel_nav: '{input_cmd_vel_nav_topic}' -> '{output_cmd_vel_nav_topic}', "
-            f"joint_vel: '{input_joint_vel_topic}' -> '{output_joint_vel_topic}'."
+            f"joint_vel: '{input_joint_vel_topic}' -> '{output_joint_vel_topic}', "
+            f"cmd_vel bypass: '{input_cmd_vel_topic}' -> '{bypass_output_cmd_vel_topic}'."
         )
+
+    def _teleop_cmd_vel_publisher(self) -> Any:
+        """
+        Return the publisher teleop base commands go out on.
+
+        The bypass output is used only when it exists and bypass_collision_monitor is set;
+        otherwise base commands go to output_cmd_vel_topic.
+
+        Returns
+        -------
+            The ROS 2 Publisher for teleop base Twist commands.
+
+        """
+        if self.pub_cmd_vel_bypass and bool(
+            self.get_parameter('bypass_collision_monitor').value
+        ):
+            return self.pub_cmd_vel_bypass
+        return self.pub_cmd_vel
 
     def joint_states_callback(self, msg: JointState) -> None:
         """
@@ -232,7 +261,7 @@ class EndEffectoryVelocitySafetyFilterNode(Node):
             msg: Input base Twist velocity command.
 
         """
-        self._process_twist_cmd(msg, self.pub_cmd_vel, 'cmd_vel')
+        self._process_twist_cmd(msg, self._teleop_cmd_vel_publisher(), 'cmd_vel')
 
     def cmd_vel_nav_callback(self, msg: Twist) -> None:
         """
@@ -310,7 +339,7 @@ class EndEffectoryVelocitySafetyFilterNode(Node):
             scaled_twist.linear.x = base_x * gain
             scaled_twist.linear.y = base_y * gain
             scaled_twist.angular.z = base_theta * gain
-            self.pub_cmd_vel.publish(scaled_twist)
+            self._teleop_cmd_vel_publisher().publish(scaled_twist)
 
         # Filter out virtual base names so only real robot joints reach stretch_driver
         base_names = {
