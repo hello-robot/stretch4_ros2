@@ -10,9 +10,12 @@ import numpy as np
 import cv2
 import yaml
 import os
+import sys
 from pathlib import Path
 import threading
+import traceback
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import StaticTransformBroadcaster
@@ -261,6 +264,7 @@ class LuxonisCameraNode(Node):
                     "Not publishing a stereo pair: it needs both the left and right head cameras.")
 
         # Initialize thread state
+        self.fatal_error = None
         self.running = True
         self.publish_thread = threading.Thread(target=self.publish_loop, daemon=True)
         self.publish_thread.start()
@@ -306,14 +310,21 @@ class LuxonisCameraNode(Node):
             return None
         
     def publish_loop(self):
-        """Main publishing loop running in separate thread"""
+        """Main Image topic publishing loop running in separate thread."""
         try:
             if self.is_gripper:
                 self.publish_gripper_frames()
             else:
                 self.publish_head_frames()
+            if self.running and rclpy.ok(context=self.context):
+                raise RuntimeError("The camera stream ended unexpectedly.")
         except Exception as e:
-            self.get_logger().error(f'Error in publish loop: {e}')
+            if not self.running or not rclpy.ok(context=self.context):
+                return  # Already shutting down, which is likely what broke the stream.
+            self.fatal_error = e
+            self.get_logger().fatal(
+                f'Luxonis camera node failed, shutting down: {e}\n{traceback.format_exc()}')
+            rclpy.try_shutdown(context=self.context)
 
     def get_rectifier(self, camera_name: str) -> CameraRectifier | None:
         """The rectifier for a camera, built the first time it is asked for.
@@ -625,8 +636,7 @@ class LuxonisCameraNode(Node):
                 config=configs.get(self.camera_types[enabled[0]].base),
             )
         else:
-            self.get_logger().warn(f"Unsupported head camera combination: {enabled or 'none selected'}!")
-            return
+            raise RuntimeError(f"Unsupported head camera combination: {enabled or 'none selected'}!")
 
         for frame in generator:
             if not self.running or not rclpy.ok():
@@ -669,11 +679,14 @@ def main(args=None):
     node = LuxonisCameraNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
+
+    if node.fatal_error is not None:
+        sys.exit(1)
 
 
 if __name__ == '__main__':
