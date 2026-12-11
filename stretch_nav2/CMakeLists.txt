@@ -45,6 +45,9 @@ if(BUILD_TESTING)
       set_tests_properties(test_autodocking PROPERTIES LABELS "pytest;hardware;autodocking")
     endif()
   endif()
+
+  ament_add_pytest_test(test_localization_scoring test/test_localization_scoring.py TIMEOUT 60)
+  ament_add_pytest_test(test_global_localization test/test_global_localization.py TIMEOUT 120)
 endif()
 
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
@@ -70,6 +73,7 @@ install(PROGRAMS
   stretch_nav2/discover_dock.py
   stretch_nav2/docking_server.py
   stretch_nav2/undocking_server.py
+  stretch_nav2/localization_tools.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
