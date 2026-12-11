@@ -1,8 +1,11 @@
 """Unit and functionality tests for EndEffectoryVelocitySafetyFilterNode."""
 
 import unittest
+from unittest.mock import patch
 
+from geometry_msgs.msg import Twist
 import rclpy
+from rclpy.parameter import Parameter
 from sensor_msgs.msg import JointState
 
 from stretch4_kinematics.state import StretchJointVelocities
@@ -157,6 +160,72 @@ class TestVelocityLimiter(unittest.TestCase):
         # so scaled_wrist_yaw == -scaled_base_theta!
         self.assertAlmostEqual(scaled_wrist_yaw, -scaled_base_theta, places=5)
         self.assertLess(abs(scaled_base_theta), 0.5)  # Must be scaled down
+
+
+class TestVelocityLimiterCollisionMonitorBypass(unittest.TestCase):
+    """Teleop base commands switch outputs at runtime via bypass_collision_monitor."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Initialize ROS 2 context once for testing node instances."""
+        rclpy.init()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        """Shutdown ROS 2 context after tests complete."""
+        rclpy.shutdown()
+
+    def _make_node(self, bypass_topic: str) -> EndEffectoryVelocitySafetyFilterNode:
+        """Build a limiter that outputs to cmd_vel_nav, optionally with a bypass topic."""
+        node = EndEffectoryVelocitySafetyFilterNode(
+            parameter_overrides=[
+                Parameter('output_cmd_vel_topic', value='cmd_vel_nav_test'),
+                Parameter('bypass_output_cmd_vel_topic', value=bypass_topic),
+            ],
+        )
+        self.addCleanup(node.destroy_node)
+        return node
+
+    def _drive(self, node: EndEffectoryVelocitySafetyFilterNode) -> tuple:
+        """Send one slow forward drive; return (monitored, bypass) publish mocks."""
+        msg = Twist()
+        msg.linear.x = 0.05
+        with patch.object(node.pub_cmd_vel, 'publish') as monitored:
+            if node.pub_cmd_vel_bypass is None:
+                node.cmd_vel_callback(msg)
+                return monitored, None
+            with patch.object(node.pub_cmd_vel_bypass, 'publish') as bypass:
+                node.cmd_vel_callback(msg)
+        return monitored, bypass
+
+    def test_default_goes_through_collision_monitor(self) -> None:
+        """With the flag at its default, commands use output_cmd_vel_topic as before."""
+        node = self._make_node('cmd_vel_bypass_test')
+        monitored, bypass = self._drive(node)
+        self.assertEqual(monitored.call_count, 1)
+        self.assertEqual(bypass.call_count, 0)
+
+    def test_flag_switches_output_at_runtime(self) -> None:
+        """Setting the flag mid-session routes later commands to the bypass topic, scaled."""
+        node = self._make_node('cmd_vel_bypass_test')
+        node.set_parameters([Parameter('bypass_collision_monitor', value=True)])
+        monitored, bypass = self._drive(node)
+        self.assertEqual(monitored.call_count, 0)
+        self.assertEqual(bypass.call_count, 1)
+        self.assertAlmostEqual(bypass.call_args[0][0].linear.x, 0.05, places=5)
+
+        node.set_parameters([Parameter('bypass_collision_monitor', value=False)])
+        monitored, bypass = self._drive(node)
+        self.assertEqual(monitored.call_count, 1)
+        self.assertEqual(bypass.call_count, 0)
+
+    def test_flag_ignored_without_bypass_topic(self) -> None:
+        """Without a bypass topic configured, the flag cannot redirect anything."""
+        node = self._make_node('')
+        self.assertIsNone(node.pub_cmd_vel_bypass)
+        node.set_parameters([Parameter('bypass_collision_monitor', value=True)])
+        monitored, _ = self._drive(node)
+        self.assertEqual(monitored.call_count, 1)
 
 
 if __name__ == '__main__':
