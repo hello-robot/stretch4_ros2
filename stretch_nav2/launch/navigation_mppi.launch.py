@@ -60,6 +60,7 @@ def generate_launch_description():
             'use_rviz': LaunchConfiguration('use_rviz'),
             'rviz_config': LaunchConfiguration('rviz_config'),
             'use_composition': LaunchConfiguration('use_composition'),
+            'use_localization_tools': LaunchConfiguration('use_localization_tools'),
         }.items(),
     )
 
@@ -105,6 +106,12 @@ def generate_launch_description():
             default_value='True',
             choices=['True', 'False'],
             description='Run Nav2 as composed components in a container (False = separate nodes for debugging)',
+        ),
+        DeclareLaunchArgument(
+            'use_localization_tools',
+            default_value='False',
+            choices=['True', 'False'],
+            description='Run the localization monitor and on-demand global localization next to AMCL',
         ),
         scoped(stretch_driver_launch),
         scoped(hlidar_launch),

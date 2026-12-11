@@ -3,7 +3,8 @@ import os
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, UnsetEnvironmentVariable
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import (AndSubstitution, LaunchConfiguration, NotSubstitution,
+                                  PathJoinSubstitution)
 from launch.launch_context import LaunchContext
 from launch_ros.substitutions import FindPackageShare
 import rclpy
@@ -79,6 +80,22 @@ def generate_launch_description():
             'use_localization': LaunchConfiguration('use_localization'),     
         }.items())
 
+    use_localization_tools_param = DeclareLaunchArgument(
+        'use_localization_tools',
+        default_value='False',
+        choices=['True', 'False'],
+        description='Run the localization monitor and on-demand global localization next to AMCL',
+    )
+
+    # Only with AMCL on a static map: under SLAM the map is built from the scan itself.
+    localization_tools_launch = IncludeLaunchDescription(
+        PathJoinSubstitution([stretch_navigation_path, 'launch', 'include',
+                              'localization.launch.py']),
+        condition=IfCondition(AndSubstitution(
+            AndSubstitution(LaunchConfiguration('use_localization_tools'),
+                            LaunchConfiguration('use_localization')),
+            NotSubstitution(LaunchConfiguration('use_slam')))))
+
     rviz_launch = IncludeLaunchDescription(
         PathJoinSubstitution([navigation_bringup_path, 'launch', 'rviz_launch.py']),
         launch_arguments={
@@ -94,7 +111,9 @@ def generate_launch_description():
         rviz_config_param,
         params_file,
         use_composition_param,
+        use_localization_tools_param,
         navigation_bringup_launch,
+        localization_tools_launch,
         *_remove_qt_plugin_env_vars(),
         rviz_launch,
         map_path_check_action,

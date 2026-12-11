@@ -1,0 +1,40 @@
+# Parameters for the localization tools (launch/include/localization.launch.py):
+#   localization_monitor        scores how well the scan matches the map at the current pose,
+#                               after every initial pose and on localization/check
+#   static_global_localization  finds the robot on the map from one scan, on
+#                               /static_global_localization/localize
+
+/**:
+  ros__parameters:
+    global_frame: map
+    occupied_thresh: 65               # map value counted as an obstacle (the map .yaml's 0.65)
+
+    # Scoring, shared by both nodes.
+    inlier_dist_m: 0.10               # a beam ending this close to a mapped obstacle is a hit
+    wall_band_m: 0.025                # a beam sample this close to a wall is in it (< half a cell)
+    min_wall_blob_cells: 10           # obstacle blobs smaller than this are not walls
+
+localization_monitor:
+  ros__parameters:
+    good_score: 0.45                  # score >= this: localized, verdict good
+    bad_score: 0.35                   # score < this: verdict bad; in between: unsure
+    amcl_wait_s: 2.0                  # after an initial pose, wait at most this long for AMCL
+                                      # to apply it before checking
+    amcl_transform_tolerance_s: 0.5   # must match AMCL's transform_tolerance (nav2_params_core.yaml)
+
+static_global_localization:
+  ros__parameters:
+    base_frame: base_footprint
+    initialpose_sigma_xy_m: 0.25      # covariance sent to AMCL with an accepted pose
+    initialpose_sigma_yaw_rad: 0.15
+
+    # Search.
+    search_xy_step_m: 0.25            # coarse grid; smaller is slower but finds poses in tight spots
+    search_yaw_step_deg: 10.0
+    min_clearance_m: 0.15             # candidate positions are at least this far from obstacles
+
+    # Decision.
+    accept_score: 0.40                # minimum score of the best pose
+    ambiguity_margin: 0.10            # the best pose must beat the best distinct alternative by this,
+    distinct_dist_m: 1.0              # where distinct = at least this far away ...
+    distinct_yaw_deg: 30.0            # ... or this much rotated
