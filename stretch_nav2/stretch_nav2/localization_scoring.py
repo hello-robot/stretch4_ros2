@@ -1,6 +1,4 @@
-"""Helpers shared by the localization monitor and global localization: the map's
-distance field, scan and TF conversions, and AMCL covariance.
-"""
+"""Localization helpers: the map's distance field, scan and TF conversions, AMCL covariance."""
 import math
 
 import cv2

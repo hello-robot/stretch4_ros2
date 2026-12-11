@@ -3,7 +3,7 @@
 A pose's fit is the fraction of beams that end within `inlier_dist_m` of an obstacle without
 passing through a wall on the way. `localize` searches the whole map coarse to fine and accepts
 the best pose only if its fit reaches `accept_score` and beats the best distinct alternative by
-`ambiguity_margin`. `score_pose` scores a known pose (used by the localization monitor).
+`ambiguity_margin`. `score_pose` scores a known pose (the localization check).
 """
 import math
 import time

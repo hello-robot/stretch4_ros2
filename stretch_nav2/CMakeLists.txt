@@ -73,8 +73,7 @@ install(PROGRAMS
   stretch_nav2/discover_dock.py
   stretch_nav2/docking_server.py
   stretch_nav2/undocking_server.py
-  stretch_nav2/localization_monitor.py
-  stretch_nav2/static_global_localization.py
+  stretch_nav2/localization_tools.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

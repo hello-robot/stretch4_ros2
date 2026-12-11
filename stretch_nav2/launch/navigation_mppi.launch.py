@@ -111,7 +111,7 @@ def generate_launch_description():
             'use_localization_tools',
             default_value='False',
             choices=['True', 'False'],
-            description='Run the localization monitor and on-demand global localization next to AMCL',
+            description='Run localization_tools next to AMCL',
         ),
         scoped(stretch_driver_launch),
         scoped(hlidar_launch),

@@ -165,9 +165,9 @@ def test_real_map_with_people_and_noise(real_map, seed):
     assert result.elapsed_s < 3.0
 
 
-# --- score_pose: the localization monitor's check --------------------------------------------
+# --- score_pose: the localization check --------------------------------------------
 # Noise-free scans score ~1.0 at the true pose, so these check separation rather than the
-# monitor's thresholds: a wrong pose scores at most about half as much.
+# check's thresholds: a wrong pose scores at most about half as much.
 MAX_WRONG = 0.55
 
 
