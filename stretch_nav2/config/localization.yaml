@@ -6,12 +6,15 @@ localization_tools:
   ros__parameters:
     global_frame: map
     base_frame: base_footprint
-    occupied_thresh: 65               # map value counted as an obstacle (the map .yaml's 0.65)
+    occupied_thresh: 65               # map value counted as an obstacle (should follow the map's .yaml (0.65))
+    free_thresh: 25                   # map values below this are free (should follow the map's .yaml (0.25))
 
     # Scoring.
     inlier_dist_m: 0.10               # a beam ending this close to a mapped obstacle is a hit
     wall_band_m: 0.025                # a beam sample this close to a wall is in it (< half a cell)
     min_wall_blob_cells: 10           # obstacle blobs smaller than this are not walls
+    ray_end_margin_m: 0.30            # wall check stops this short of the beam end; raise for
+                                      # thick or slightly misaligned walls
 
     # Check (localization/check and after every initialpose).
     good_score: 0.45                  # score >= this: localized, verdict good
@@ -23,6 +26,8 @@ localization_tools:
     search_xy_step_m: 0.25            # coarse grid; smaller is slower, finds tighter spots
     search_yaw_step_deg: 10.0
     min_clearance_m: 0.15             # candidate positions are at least this far from obstacles
+    coarse_num_beams: 90              # beams per coarse candidate; fewer is faster, less sure
+    num_refine: 30                    # coarse candidates refined; raise for big or repetitive maps
 
     # Localize decision.
     accept_score: 0.40                # minimum score of the best pose

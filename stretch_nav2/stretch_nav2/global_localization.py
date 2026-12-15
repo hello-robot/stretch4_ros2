@@ -14,18 +14,16 @@ import numpy as np
 
 from stretch_nav2.localization_scoring import DistanceField
 
-# Map values below this are free space (map_server's default free_thresh of 0.25).
-FREE_THRESH = 25
+
 # Distance (m) assigned to beam endpoints outside the map; also the scale of the smooth objective.
 MAX_ERROR_M = 0.50
 
-# Beams used at each stage: few for the exhaustive coarse pass, all (up to a cap) at the end.
-COARSE_NUM_BEAMS = 90
+# Beams used in refinement stages 2 and 3; the coarse pass uses
+# coarse_num_beams.
 REFINE_BEAMS = 120
 FINAL_BEAMS = 360
 
-# How many candidates go on to each refinement stage.
-NUM_REFINE = 30
+# Stage-2 results that go on to stage 3.
 NUM_FINAL = 5
 
 # Refinement grids. Stage 2 searches +-1 coarse step around each candidate; stage 3 searches
@@ -48,10 +46,8 @@ COARSE_SHORTLIST = 2000
 # range is the beam length the coarse hit tolerance is sized for.
 COARSE_TOLERANCE_RANGE_M = 1.5
 
-# See-through check: points sampled along each beam, stopping short of the endpoint so the wall
-# the beam actually hit doesn't count against it.
+# See-through check: points sampled along each beam (up to ray_end_margin_m short of its end).
 RAY_SAMPLES = 8
-RAY_END_MARGIN_M = 0.30
 # Coarse pass memory bound: lookups per chunk of candidate positions.
 COARSE_CHUNK_LOOKUPS = 3_000_000
 
@@ -81,6 +77,16 @@ class LocalizerParams:
     # Obstacle blobs smaller than this are not walls (specks a planar beam passes between).
     # Larger values also drop the furniture that tells similar places apart.
     min_wall_blob_cells: int = 10
+    # Map values below this are free space (the map .yaml's free_thresh of 0.25).
+    free_thresh: int = 25
+    # Beams scored per candidate in the coarse pass. Fewer is faster but less discriminating.
+    coarse_num_beams: int = 90
+    # Coarse candidates refined. More is slower but less likely to miss the true pose in large or
+    # repetitive maps.
+    num_refine: int = 30
+    # The see-through check stops this short of each beam's endpoint, so the wall the beam hit
+    # doesn't count against it.
+    ray_end_margin_m: float = 0.30
 
 
 @dataclass
@@ -137,7 +143,8 @@ class GlobalLocalizer:
         self.step_cells = max(1, int(round(self.p.search_xy_step_m / self.res)))
         self.xy_step_m = self.step_cells * self.res
         grid = field.grid
-        free = (grid >= 0) & (grid < FREE_THRESH) & (field.dist_m >= self.p.min_clearance_m)
+        free = ((grid >= 0) & (grid < self.p.free_thresh)
+                & (field.dist_m >= self.p.min_clearance_m))
         on_grid = np.zeros_like(free)
         on_grid[::self.step_cells, ::self.step_cells] = True
         self.cand_rows, self.cand_cols = np.nonzero(free & on_grid)
@@ -183,7 +190,7 @@ class GlobalLocalizer:
         """Samples along each beam, short of its endpoint: (M, K, 2) and valid mask (M, K)."""
         r = np.hypot(pts[:, 0], pts[:, 1])
         samples = pts[:, None, :] * self.ray_fracs[None, :, None]
-        valid = (r[:, None] * self.ray_fracs[None, :]) < (r[:, None] - RAY_END_MARGIN_M)
+        valid = (r[:, None] * self.ray_fracs[None, :]) < (r[:, None] - self.p.ray_end_margin_m)
         return samples, valid
 
     # ---------------------------------------------------------------- coarse
@@ -203,7 +210,7 @@ class GlobalLocalizer:
 
     def _coarse(self, points):
         """Fit for every (yaw, position) candidate -> yaws, (num_yaws, num_positions)."""
-        pts = _subset(points, COARSE_NUM_BEAMS)
+        pts = _subset(points, self.p.coarse_num_beams)
         m = pts.shape[0]
         samples, valid = self._interior(pts)
         pad, width, inlier_flat, wall_flat = self._padded(float(np.max(np.hypot(*pts.T))))
@@ -316,7 +323,7 @@ class GlobalLocalizer:
             return GlobalResult(False, 'map has no free cells to search')
 
         yaws, scores = self._coarse(pts)
-        coarse = self._pick_spaced(yaws, scores, NUM_REFINE)
+        coarse = self._pick_spaced(yaws, scores, self.p.num_refine)
 
         # Stage 2 only has to land in the right basin: a beam subset is enough.
         mid = _subset(pts, REFINE_BEAMS)
