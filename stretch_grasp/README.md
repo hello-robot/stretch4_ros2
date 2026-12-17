@@ -34,7 +34,7 @@ ros2 launch stretch_grasp pregrasp.launch.py use_obstacle_avoidance:=false
 
 ## How it moves
 
-If the arm can reach from where the robot stands, the base only turns. Otherwise:
+It aims for the arm to be about half extended, which leaves it room to close in on the object. If the object is already within that reach, the base only turns. Otherwise:
 
 1. Retract the arm.
 1. Drive to 30 cm short of the final position, with Nav2 or in a straight line.
@@ -44,6 +44,8 @@ If the arm can reach from where the robot stands, the base only turns. Otherwise
 
 If something blocks the base but the arm can still reach, it carries on from there. Distances, speeds and gripper angles are in [config/pregrasp.yaml](config/pregrasp.yaml).
 
+It moves slowly unless a goal sets its own speeds, as web teleop does to follow its speed setting. Nav2 drives at the speed set in its own parameters.
+
 ## Use it from your own code
 
 | Name | Type | Node |
@@ -51,7 +53,7 @@ If something blocks the base but the arm can still reach, it carries on from the
 | `/rgbd_lookup/pixel_to_point` | [PixelToPoint](srv/PixelToPoint.srv) service | `rgbd_lookup.py`: the 3D point behind a pixel |
 | `/stretch_grasp/move_to_pregrasp` | [MoveToPregrasp](action/MoveToPregrasp.action) action | `pregrasp_server.py`: moves the robot to a 3D point |
 
-Each action goal can turn Nav2 and obstacle avoidance on or off for itself:
+Each action goal can set its own speeds, and turn Nav2 and obstacle avoidance on or off for itself:
 
 ```bash
 ros2 action send_goal --feedback /stretch_grasp/move_to_pregrasp stretch_grasp/action/MoveToPregrasp \

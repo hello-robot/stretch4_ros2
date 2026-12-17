@@ -13,6 +13,11 @@ uint8 use_nav2
 # Send the base motion this server drives itself through the collision monitor, which stops
 # the base short of obstacles. Nav2 always avoids obstacles, whatever this is set to.
 uint8 use_obstacle_avoidance
+
+# Speed limits. 0 uses the server's parameter of the same name. Nav2 drives at its own speed.
+float64 linear_speed   # m/s, of the base, lift and arm
+float64 turn_speed     # rad/s, of the base
+float64 wrist_speed    # rad/s
 ---
 bool success
 string message
