@@ -9,6 +9,7 @@ find_package(action_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/MoveToPregrasp.action"
+  "srv/DepthMap.srv"
   "srv/PixelToPoint.srv"
   DEPENDENCIES geometry_msgs action_msgs
 )
@@ -27,9 +28,10 @@ install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_clearance test/test_clearance.py)
   ament_add_pytest_test(test_geometry test/test_geometry.py)
   ament_add_pytest_test(test_planner test/test_planner.py)
-  ament_add_pytest_test(test_nodes test/test_nodes.py TIMEOUT 180)
+  ament_add_pytest_test(test_nodes test/test_nodes.py TIMEOUT 300)
 endif()
 
 ament_export_dependencies(rosidl_default_runtime)

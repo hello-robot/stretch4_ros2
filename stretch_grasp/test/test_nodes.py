@@ -25,7 +25,14 @@ from rclpy.executors import MultiThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile  # noqa: E402
-from sensor_msgs.msg import CameraInfo, CompressedImage, JointState, PointCloud2, PointField  # noqa: E402
+from sensor_msgs.msg import (  # noqa: E402
+    CameraInfo,
+    CompressedImage,
+    JointState,
+    LaserScan,
+    PointCloud2,
+    PointField,
+)
 from sensor_msgs_py.point_cloud2 import create_cloud  # noqa: E402
 from std_msgs.msg import Bool, Header  # noqa: E402
 from stretch4_kinematics import StretchJointPositions  # noqa: E402
@@ -33,7 +40,7 @@ import tf2_ros  # noqa: E402
 
 from stretch_core.vision.vision_topics import VisionTopics  # noqa: E402
 from stretch_grasp.action import MoveToPregrasp  # noqa: E402
-from stretch_grasp.srv import PixelToPoint  # noqa: E402
+from stretch_grasp.srv import DepthMap, PixelToPoint  # noqa: E402
 from stretch_grasp_nodes.geometry import compose_2d  # noqa: E402
 from stretch_grasp_nodes.planner import GRASP_FRAME  # noqa: E402
 from stretch_grasp_nodes.pregrasp_server import PregraspServer  # noqa: E402
@@ -82,6 +89,8 @@ class FakeRobot(Node):
         self.homed_pub.publish(Bool(data=True))
         self.runstop_pub = self.create_publisher(Bool, '/is_runstopped', latched)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 1)
+        self.scan_pub = self.create_publisher(LaserScan, '/scan_filtered', qos_profile_sensor_data)
+        self.create_timer(0.1, self.publish_scan, callback_group=group)
         self.create_subscription(Twist, '/cmd_vel', lambda m: self.on_twist(m, False), 1)
         self.create_subscription(Twist, '/cmd_vel_nav', lambda m: self.on_twist(m, True), 1)
         self.create_service(GetState, '/collision_monitor/get_state', self.monitor_state)
@@ -100,6 +109,9 @@ class FakeRobot(Node):
         self.topics_used = set()
         self.max_x = math.inf       # where the collision monitor stops the base, in odometry x
         self.monitor_active = True
+        self.table = None           # (x, y, heading): its edge is through x, y, across heading
+        self.closest = math.inf     # the base ever got to it
+        self.has_lidar = True
         self.nav_goals = []
         self.events = []
         self.speeds = {}            # last speed asked of each joint
@@ -133,6 +145,24 @@ class FakeRobot(Node):
         message = JointState(name=names, position=positions)
         message.header.stamp = now
         self.joint_pub.publish(message)
+
+    def publish_scan(self):
+        if not self.has_lidar:
+            return
+        scan = LaserScan(angle_min=-math.pi, angle_max=math.pi, angle_increment=math.radians(0.5),
+                         range_min=0.1, range_max=30.0)
+        scan.header.frame_id = 'base_footprint'
+        scan.header.stamp = self.get_clock().now().to_msg()
+        angles = scan.angle_min + scan.angle_increment * np.arange(721)
+        ranges = np.full(721, np.inf)
+        if self.table is not None:
+            x, y, heading = self.table
+            distance = (x - self.base[0]) * math.cos(heading) + (y - self.base[1]) * math.sin(heading)
+            self.closest = min(self.closest, distance - 0.25)
+            facing = np.cos(angles + self.base[2] - heading)
+            ranges[facing > 0.1] = distance / facing[facing > 0.1]
+        scan.ranges = ranges.tolist()
+        self.scan_pub.publish(scan)
 
     def move_arm(self, handle):
         trajectory = handle.request.trajectory
@@ -178,7 +208,8 @@ class Rig:
         self.server = PregraspServer(parameter_overrides=[
             Parameter('use_calibrated_urdf', value=False),
             Parameter('linear_speed', value=0.6), Parameter('turn_speed', value=1.5)])
-        self.lookup = RGBDLookup()
+        # The fake camera is in none of the places that the real robot's are calibrated to.
+        self.lookup = RGBDLookup(parameter_overrides=[Parameter('camera_extrinsics_file', value='')])
         self.client = Node('client')
         self.action = ActionClient(self.client, MoveToPregrasp, '/stretch_grasp/move_to_pregrasp')
         self.executor = MultiThreadedExecutor(num_threads=12)
@@ -332,6 +363,43 @@ def test_blocked_within_reach_makes_up_for_it_with_the_arm(rig):
     assert rig.gripper_error(FAR) < 0.03
 
 
+def table_in_front_of(target, robot, depth):
+    """Return the edge of a table that `target` is `depth` behind."""
+    heading = math.atan2(target[1] - robot.base[1], target[0] - robot.base[0])
+    return (target[0] - depth * math.cos(heading), target[1] - depth * math.sin(heading), heading)
+
+
+def test_stops_short_of_the_table_and_reaches_over_it(rig):
+    rig.robot.table = table_in_front_of(FAR, rig.robot, 0.65)  # past where the base would go
+    outcome = rig.run(FAR)
+    assert outcome.result.success, outcome.result.message
+    assert rig.gripper_error(FAR) < 0.03
+    assert 0.07 < rig.robot.closest < 0.15
+    assert rig.robot.joints['arm_joint'] > 0.33
+
+
+def test_does_not_touch_a_table_it_cannot_reach_over(rig):
+    rig.robot.table = table_in_front_of(FAR, rig.robot, 1.2)
+    outcome = rig.run(FAR)
+    assert not outcome.result.success and 'in the way' in outcome.result.message
+    # The gripper sticks out in front of the base, and stops first.
+    assert 0.3 < rig.robot.closest < 0.5
+    assert [e[1] for e in rig.robot.events] == [('arm_joint',)]
+
+
+def test_ignores_obstacles_without_avoidance(rig):
+    rig.robot.table = table_in_front_of(FAR, rig.robot, 1.2)
+    outcome = rig.run(FAR, use_obstacle_avoidance=DISABLE)
+    assert outcome.result.success, outcome.result.message
+
+
+def test_refuses_to_drive_without_lidar(rig):
+    rig.robot.has_lidar = False
+    time.sleep(1.6)
+    outcome = rig.run(FAR)
+    assert not outcome.result.success and 'lidar' in outcome.result.message
+
+
 def test_cancel_while_driving(rig):
     stages = []
     handle = rig.send(FAR, stages=stages)
@@ -435,6 +503,7 @@ def test_pixel_to_point(rig, request_, expected):
     response = pixel_to_point(rig, **request_)
     assert response.success, response.message
     assert response.point.header.frame_id == 'wheel_odom'
+    assert 0.0 < response.error < 0.05
     x, y, _ = compose_2d(rig.robot.base, (expected[0], expected[1], 0.0))
     p = response.point.point
     assert (p.x, p.y, p.z) == pytest.approx((x, y, expected[2]), abs=0.05)
@@ -453,3 +522,34 @@ def test_pixel_to_point_failures(rig):
     time.sleep(1.2)
     response = pixel_to_point(rig, camera='head_right', u=960.0, v=600.0)
     assert not response.success  # the data is stale now
+
+
+@pytest.mark.parametrize('camera, center, beside', [('head_right', 1.5, 2.2), ('gripper', 0.7, 0.71)])
+def test_depth_map(rig, camera, center, beside):
+    publish_sensors(rig)
+    client = rig.client.create_client(DepthMap, '/rgbd_lookup/depth_map')
+    assert client.wait_for_service(timeout_sec=5.0)
+    response = rig.wait(client.call_async(DepthMap.Request(camera=camera, columns=33, rows=21)), 10.0)
+    assert response.success, response.message
+    distance = np.array(response.distance).reshape(21, 33) * 0.02
+    error = np.array(response.error).reshape(21, 33)
+    assert distance[10, 16] == pytest.approx(center, abs=0.03) and 0 < error[10, 16] <= 5
+    assert distance[10, 20] == pytest.approx(beside, abs=0.05)
+    if camera == 'head_right':
+        assert distance[10, 0] == 0  # past the end of the wall
+    assert not rig.wait(client.call_async(DepthMap.Request(camera=camera)), 5.0).success
+
+
+def test_measured_camera_poses_replace_the_urdf(rig, tmp_path):
+    """The left and right cameras go by their measured pose in the center camera."""
+    path = tmp_path / 'camera_extrinsics.yaml'
+    shifted = np.eye(4)
+    shifted[0, 3] = 0.5
+    path.write_text(f'left_to_center: {np.eye(4).tolist()}\nright_to_center: {shifted.tolist()}\n')
+    lookup = rig.lookup
+    lookup.set_parameters([Parameter('camera_extrinsics_file', value=str(path))])
+    poses = lookup.load_camera_extrinsics()
+    assert set(poses) == {'head_left', 'head_right'} and poses['head_right'][0, 3] == 0.5
+    path.write_text('left_to_center: 3\n')
+    assert lookup.load_camera_extrinsics() == {}
+    lookup.set_parameters([Parameter('camera_extrinsics_file', value='')])

@@ -6,6 +6,11 @@ If the object is within about half the arm's reach, the base only turns. Otherwi
 drives to a staging pose a little short of the final one, raises the arm there, then goes
 straight in, so the gripper does not rise up into the edge of a table. The drive to the
 staging pose is Nav2's with `use_nav2`, and a straight line otherwise.
+
+With obstacle avoidance, the base stops `min_clearance` short of anything in the way, and the
+arm makes up for the rest if it can. The collision monitor alone is not enough for that: it
+slows the base down as it gets closer, so a base on its way to a point past the edge of a table
+creeps up until it touches. It may also not know about the gripper.
 """
 
 import math
@@ -30,14 +35,16 @@ from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile
 from rclpy.time import Time
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import JointState, LaserScan
 from std_msgs.msg import Bool
 import tf2_ros
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from stretch_grasp.action import MoveToPregrasp
+from stretch4_kinematics import StretchJointPositions
+from stretch_grasp_nodes.clearance import clearance_ahead
 from stretch_grasp_nodes.geometry import (
     compose_2d,
     relative_2d,
@@ -45,11 +52,13 @@ from stretch_grasp_nodes.geometry import (
     transform_to_matrix,
     yaw_of,
 )
-from stretch_grasp_nodes.planner import PlanningError, PregraspPlanner
+from stretch_grasp_nodes.planner import GRASP_FRAME, PlanningError, PregraspPlanner
 
 BASE_FRAME = 'base_footprint'
 CONTROL_PERIOD = 0.05   # s; the driver stops the base after 0.5 s without a command
 STALE_AFTER = 1.0       # s
+SCAN_STALE_AFTER = 1.5  # s; scans can take most of a second to arrive
+GRIPPER_OVERHANG = 0.35  # m, about how far the retracted arm sticks out past the base
 # The goal field and parameter that limits each joint's speed.
 JOINT_SPEEDS = {'lift': 'linear_speed', 'arm': 'linear_speed',
                 'wrist_yaw': 'wrist_speed', 'wrist_pitch': 'wrist_speed', 'wrist_roll': 'wrist_speed'}
@@ -86,6 +95,8 @@ class PregraspServer(Node):
         self.declare_parameter('linear_speed', 0.056)        # m/s, base, lift and arm
         self.declare_parameter('turn_speed', 0.2)            # rad/s, base
         self.declare_parameter('wrist_speed', 0.53)          # rad/s
+        self.declare_parameter('min_clearance', 0.1)         # m, with obstacle avoidance
+        self.declare_parameter('scan_topic', '/scan_filtered')
         self.declare_parameter('nav2_timeout', 120.0)        # s
         self.declare_parameter('odom_frame', 'wheel_odom')
         self.declare_parameter('map_frame', 'map')
@@ -112,6 +123,8 @@ class PregraspServer(Node):
         self.joints_stamp = None
         self.is_homed = None
         self.is_runstopped = None
+        self.obstacles = None        # (N, 2) in the odometry frame
+        self.obstacles_stamp = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(JointState, '/joint_states', self.on_joint_states, 1,
                                  callback_group=group)
@@ -121,6 +134,9 @@ class PregraspServer(Node):
         self.create_subscription(Bool, '/is_runstopped',
                                  lambda m: setattr(self, 'is_runstopped', m.data), latched,
                                  callback_group=group)
+
+        self.create_subscription(LaserScan, self.param('scan_topic'), self.on_scan,
+                                 qos_profile_sensor_data, callback_group=group)
 
         self.cmd_vel_pub = self.create_publisher(Twist, self.param('cmd_vel_topic'), 1)
         self.monitored_cmd_vel_pub = self.create_publisher(
@@ -162,6 +178,37 @@ class PregraspServer(Node):
             **{n: positions.get(f'{n}_joint', 0.0) for n in ('wrist_yaw', 'wrist_pitch', 'wrist_roll')},
         }
         self.joints_stamp = time.monotonic()
+
+    def on_scan(self, scan):
+        try:
+            # Where the robot was when the scan was taken, not where it is now.
+            transform = self.tf_buffer.lookup_transform(
+                self.param('odom_frame'), scan.header.frame_id, Time.from_msg(scan.header.stamp),
+                timeout=Duration(seconds=0.1))
+        except tf2_ros.TransformException as e:
+            self.get_logger().warning(f'Cannot use a lidar scan: {e}', throttle_duration_sec=10.0)
+            return
+        ranges = np.asarray(scan.ranges, dtype=np.float64)
+        angles = scan.angle_min + scan.angle_increment * np.arange(len(ranges))
+        seen = np.isfinite(ranges) & (ranges >= scan.range_min) & (ranges <= scan.range_max)
+        points = ranges[seen, None] * np.column_stack(
+            [np.cos(angles[seen]), np.sin(angles[seen]), np.zeros(seen.sum())])
+        self.obstacles = transform_points(transform_to_matrix(transform.transform), points)[:, :2]
+        self.obstacles_stamp = time.monotonic()
+
+    def clearance(self, base, velocity, gripper_tip):
+        """Return the gap to what is ahead of a base at (x, y, yaw) in the odometry frame."""
+        if self.obstacles_stamp is None or time.monotonic() - self.obstacles_stamp > SCAN_STALE_AFTER:
+            raise PregraspFailed('No lidar scans, which obstacle avoidance needs')
+        c, s = math.cos(base[2]), math.sin(base[2])
+        # Row vectors times this is the inverse rotation.
+        points = (self.obstacles - base[:2]) @ np.array([[c, -s], [s, c]])
+        return clearance_ahead(points, velocity, gripper_tip)
+
+    def gripper_tip(self):
+        """Return (x, y) of the gripper in the base's frame, with the joints where they are."""
+        grasp = self.planner.kinematics.forward(StretchJointPositions(**self.joints), GRASP_FRAME)
+        return grasp.translation[:2]
 
     def check_robot(self):
         """Raise if the robot cannot be moved now."""
@@ -257,6 +304,7 @@ class PregraspServer(Node):
         self.check_robot()
         if use_avoidance:
             self.check_collision_monitor()
+        self.use_avoidance = use_avoidance
         self.base_pub = self.monitored_cmd_vel_pub if use_avoidance else self.cmd_vel_pub
 
         # The target and goals are kept in the odometry frame while the base moves.
@@ -266,6 +314,10 @@ class PregraspServer(Node):
         target = transform_points(to_odom, np.array([[p.x, p.y, p.z]]))[0]
 
         plan = self.plan(target)
+        x, y, z = self.in_base(target)
+        self.get_logger().info(
+            f'Object at ({x:.2f}, {y:.2f}, {z:.2f}) from the base, driving '
+            f'{math.hypot(plan.base[0], plan.base[1]):.2f} m, arm at {plan.joints["arm"]:.2f} m')
         if plan.drives and not use_nav2:
             self.check_drive_distance(plan)
         self.fill_pregrasp_pose(result, target, plan)
@@ -290,10 +342,15 @@ class PregraspServer(Node):
         if plan.drives:
             self.stage('driving to the object')
             try:
-                self.drive_to(compose_2d(start, self.staging_pose(plan, staging_distance)))
+                self.drive_to(compose_2d(start, self.staging_pose(plan, staging_distance)),
+                              guard_gripper=True)
             except Blocked:
-                plan = self.plan_from_here(target, heading, plan.pitch)
-                final = None
+                # It may just be the gripper that is at the edge of the table. If so, the base
+                # can go on once the arm is raised. Further away, something else is in the way.
+                x, y, _ = relative_2d(self.base_pose(), final)
+                if math.hypot(x, y) > staging_distance + GRIPPER_OVERHANG:
+                    plan = self.plan_from_here(target, heading, plan.pitch)
+                    final = None
         else:
             self.stage('turning to the object')
             self.drive_to(final)
@@ -471,14 +528,17 @@ class PregraspServer(Node):
         if outcome.status != GoalStatus.STATUS_SUCCEEDED:
             raise PregraspFailed('Navigation could not get to the object')
 
-    def drive_to(self, goal):
+    def drive_to(self, goal, guard_gripper=False):
         """
         Drive to (x, y, yaw) in the odometry frame: turn first, then go straight there.
 
         The base is omnidirectional, so once it faces the right way it needs no more turning.
         Raises Blocked if it stops getting closer, as it does when the collision monitor
-        holds it back.
+        holds it back. With obstacle avoidance, also if it gets within `min_clearance` of
+        something ahead of the base or, with `guard_gripper`, of the gripper.
         """
+        gripper_tip = self.gripper_tip() if guard_gripper else None
+        min_clearance = self.param('min_clearance')
         max_linear, max_angular = self.speeds['linear_speed'], self.speeds['turn_speed']
         ramp = 0.0
         turning = True
@@ -487,7 +547,8 @@ class PregraspServer(Node):
             while True:
                 self.check_canceled()
                 self.check_robot()
-                x, y, yaw = relative_2d(self.base_pose(), goal)
+                base = self.base_pose()
+                x, y, yaw = relative_2d(base, goal)
                 distance = math.hypot(x, y)
                 if turning and abs(yaw) < ANGLE_TOLERANCE:
                     turning, best = False, math.inf
@@ -507,6 +568,11 @@ class PregraspServer(Node):
                     twist.angular.z = math.copysign(speed * ramp, yaw)
                 if not turning and distance > POSITION_TOLERANCE / 2:
                     speed = min(max(1.0 * distance, 0.03), max_linear) * ramp
+                    if self.use_avoidance:
+                        room = self.clearance(base, (x, y), gripper_tip) - min_clearance
+                        if room <= 0.0:
+                            raise Blocked('Something is in the way')
+                        speed = min(speed, max(room, 0.02))
                     twist.linear.x = speed * x / distance
                     twist.linear.y = speed * y / distance
                 self.base_pub.publish(twist)

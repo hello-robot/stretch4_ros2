@@ -8,10 +8,10 @@ from sensor_msgs.msg import CameraInfo
 from stretch_grasp_nodes.geometry import (
     compose_2d,
     front_surface,
-    pixel_to_ray,
-    point_along_ray,
+    pixels_to_rays,
     point_from_depth_image,
     relative_2d,
+    surfaces_along_rays,
     unrotate_pixel,
 )
 
@@ -23,17 +23,17 @@ K = np.array([[515.0, 0, 960], [0, 515.0, 600], [0, 0, 1]])
     ('plumb_bob', [0.05, -0.02, 0.001, 0.001, 0.0]),
     ('wide_angle', [0.1, 0.02, 1e-4, 1e-4, 0.001, 0.09, 0.01, 0.0, 1e-4, 0, 1e-4, 0, 0.001, 0.001]),
 ])
-def test_pixel_to_ray_inverts_projection(model, d):
+def test_pixels_to_rays_inverts_projection(model, d):
     info = CameraInfo(distortion_model=model, d=[float(x) for x in d], k=K.flatten().tolist())
     point = np.array([[[0.4, -0.3, 1.0]]])
     project = cv2.fisheye.projectPoints if model == 'equidistant' else cv2.projectPoints
     u, v = project(point, np.zeros(3), np.zeros(3), K, np.array(d))[0].reshape(2)
-    assert pixel_to_ray(u, v, info) == pytest.approx(point[0, 0], abs=1e-3)
+    assert pixels_to_rays([[u, v]], info)[0] == pytest.approx(point[0, 0], abs=1e-3)
 
 
-def test_pixel_to_ray_rejects_unknown_model():
+def test_pixels_to_rays_rejects_unknown_model():
     with pytest.raises(ValueError):
-        pixel_to_ray(0, 0, CameraInfo(distortion_model='omnidir', k=K.flatten().tolist()))
+        pixels_to_rays([[0, 0]], CameraInfo(distortion_model='omnidir', k=K.flatten().tolist()))
 
 
 def test_front_surface():
@@ -44,26 +44,34 @@ def test_front_surface():
     assert front_surface([], 4, 0.06) is None
 
 
-def test_point_along_ray_picks_the_object_not_the_wall():
+def test_surfaces_along_rays_picks_the_object_not_the_wall():
     y, x = np.mgrid[-1:1:0.02, -1:1:0.02]
     wall = np.stack([x.ravel(), y.ravel(), np.full(x.size, 2.0)], axis=1)
     near = (abs(x) < 0.05) & (abs(y) < 0.05)
     cup = np.stack([x[near], y[near], np.full(near.sum(), 1.0)], axis=1)
     behind = wall * [1, 1, -1]
     cloud = np.concatenate([wall, cup, behind])
-    assert point_along_ray(cloud, np.array([0, 0, 1.0]), [1.0, 2.5]) == pytest.approx([0, 0, 1], abs=0.01)
-    ray = np.array([0.3, 0, 1.0])
-    assert point_along_ray(cloud, ray, [1.0, 2.5]) == pytest.approx([0.6, 0, 2], abs=0.05)
-    assert point_along_ray(cup, ray, [1.0, 2.5]) is None
+    # At the cup, at the wall, just past the cup's edge, and outside what the camera covers.
+    rays = np.array([[0, 0, 1.0], [0.3, 0, 1.0], [0.055, 0, 1.0], [np.nan, np.nan, 1.0]])
+    distances, errors = surfaces_along_rays(cloud, rays, [1.0, 2.5])
+    assert distances[:2] == pytest.approx([1, 2 * np.hypot(0.3, 1)], abs=0.03)
+    assert (errors[:2] < 0.05).all() and errors[1] > errors[0]
+    assert errors[2] > 0.5  # it could be either
+    assert np.isnan(distances[3]) and np.isnan(errors[3])
+    assert np.isnan(surfaces_along_rays(cup, rays[1:2], [1.0, 2.5])[0][0])
+    assert np.isnan(surfaces_along_rays(np.empty((0, 3)), rays, [1.0, 2.5])[0]).all()
 
 
 def test_point_from_depth_image():
     depth = np.zeros((400, 640), dtype=np.uint16)
     depth[:, :300] = 500
     ray = np.array([0.1, 0.2, 1.0])
-    assert point_from_depth_image(depth, 100, 200, ray) == pytest.approx([0.05, 0.1, 0.5])
-    assert point_from_depth_image(depth, 305, 200, ray) is not None  # a hole next to a surface
-    assert point_from_depth_image(depth, 500, 200, ray) is None
+    point, error = point_from_depth_image(depth, 100, 200, ray)
+    assert point == pytest.approx([0.05, 0.1, 0.5]) and 0 < error < 0.03
+    assert point_from_depth_image(depth, 305, 200, ray)[0] is not None  # a hole next to a surface
+    assert point_from_depth_image(depth, 500, 200, ray) == (None, None)
+    depth[:, 300:] = 2000
+    assert point_from_depth_image(depth, 301, 200, ray)[1] > 1.0  # could be either side of the edge
 
 
 @pytest.mark.parametrize('turns', [-1, 0, 1, 2, 3])
