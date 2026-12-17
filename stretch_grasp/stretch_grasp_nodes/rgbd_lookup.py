@@ -6,9 +6,12 @@ The gripper camera has its own depth image, aligned with its right color camera.
 cameras have none, so their depth comes from the two lidars: this projects the latest scans
 onto the ray through the pixel. Doing that only when asked costs nothing in between, and does
 not need stretch_core's rgbd_node, which publishes a second copy of the color images.
+
+~/depth_map does the same over a grid of the image, to show where clicking works and how well.
 """
 
 from functools import partial
+import os
 import threading
 
 import cv2
@@ -25,13 +28,15 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 from sensor_msgs_py.point_cloud2 import read_points
 import tf2_ros
+import yaml
 
-from stretch_core.vision.vision_topics import VisionTopics
-from stretch_grasp.srv import PixelToPoint
+from stretch4_body.subsystem.cameras.models.camera_calibration import DEFAULT_CALIBRATION_FOLDER_PATH
+from stretch_core.vision.vision_topics import VisionFrames, VisionTopics
+from stretch_grasp.srv import DepthMap, PixelToPoint
 from stretch_grasp_nodes.geometry import (
-    pixel_to_ray,
-    point_along_ray,
+    pixels_to_rays,
     point_from_depth_image,
+    surfaces_along_rays,
     transform_points,
     transform_to_matrix,
 )
@@ -40,6 +45,7 @@ HEAD_CAMERAS = {'head_left': 'left', 'head_right': 'right', 'head_center': 'cent
 GRIPPER_CAMERA = 'gripper'
 LIDARS = ('left', 'right')
 COMPRESSED_DEPTH_HEADER_BYTES = 12
+MAX_DEPTH_MAP_CELLS = 20000
 
 
 class LookupFailed(Exception):
@@ -47,7 +53,7 @@ class LookupFailed(Exception):
 
 
 class RGBDLookup(Node):
-    """Serve ~/pixel_to_point."""
+    """Serve ~/pixel_to_point and ~/depth_map."""
 
     def __init__(self, **kwargs):
         super().__init__('rgbd_lookup', **kwargs)
@@ -56,6 +62,11 @@ class RGBDLookup(Node):
         self.declare_parameter('max_distance', 5.0)  # m
         # How far from the pixel's ray to look for lidar returns, widening until there are some.
         self.declare_parameter('search_radii_deg', [0.6, 1.2, 2.5])
+        # How well the cameras and lidars are calibrated to each other, for the error estimate.
+        self.declare_parameter('angular_error_deg', 0.5)
+        self.declare_parameter('camera_extrinsics_file', os.path.join(
+            DEFAULT_CALIBRATION_FOLDER_PATH, 'camera_extrinsics.yaml'))
+        self.to_center_camera = self.load_camera_extrinsics()
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -82,6 +93,32 @@ class RGBDLookup(Node):
 
         self.create_service(PixelToPoint, '~/pixel_to_point', self.pixel_to_point,
                             callback_group=ReentrantCallbackGroup())
+        # One at a time, so that slow maps cannot take every thread from the clicks.
+        self.create_service(DepthMap, '~/depth_map', self.depth_map,
+                            callback_group=MutuallyExclusiveCallbackGroup())
+
+    def load_camera_extrinsics(self):
+        """
+        Load the poses of the left and right head cameras in the center one, where measured.
+
+        The URDF has these too, but the center camera is calibrated to the lidar after the other
+        two are placed, which moves it and not them. That left them 1.5 degrees off on one
+        robot: 8 cm at 3 m.
+        """
+        path = self.get_parameter('camera_extrinsics_file').value
+        poses = {}
+        try:
+            with open(path) as f:
+                extrinsics = yaml.safe_load(f)
+            for side in ('left', 'right'):
+                matrix = np.array(extrinsics[f'{side}_to_center'], dtype=np.float64)
+                if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+                    raise ValueError(f'{side}_to_center is not a 4x4 matrix')
+                poses[f'head_{side}'] = matrix
+        except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as e:
+            self.get_logger().warning(f'Using the head camera poses in the URDF, not the measured ones: {e!r}')
+            return {}
+        return poses
 
     def store(self, key, message):
         with self.latest_lock:
@@ -106,55 +143,89 @@ class RGBDLookup(Node):
 
     def pixel_to_point(self, request, response):
         try:
-            frame, point = self.locate(request)
-            distance = float(np.linalg.norm(point))
-            if distance > self.get_parameter('max_distance').value:
-                raise LookupFailed(f'That point is too far away ({distance:.1f} m)')
+            info = self.camera_info(request.camera)
+            u, v = request.u, request.v
+            if not request.normalized:
+                u, v = u / info.width, v / info.height
+            if not (0 <= u <= 1 and 0 <= v <= 1):
+                raise LookupFailed(f'Pixel ({u * info.width:.0f}, {v * info.height:.0f}) is outside the image')
+            frame, points, distances, errors = self.locate(request.camera, info, np.array([[u, v]]))
+            if not np.isfinite(distances[0]):
+                raise LookupFailed('No depth at that point. Try another spot on the object')
+            if distances[0] > self.get_parameter('max_distance').value:
+                raise LookupFailed(f'That point is too far away ({distances[0]:.1f} m)')
             odom_frame = self.get_parameter('odom_frame').value
-            x, y, z = transform_points(self.lookup_matrix(odom_frame, frame), point[None])[0]
+            x, y, z = transform_points(self.lookup_matrix(odom_frame, frame), points)[0]
         except LookupFailed as e:
             self.get_logger().warning(str(e))
             response.success, response.message = False, str(e)
             return response
         response.success = True
-        response.distance = distance
+        response.distance, response.error = float(distances[0]), float(errors[0])
         response.point = PointStamped()
         response.point.header.frame_id = odom_frame
         response.point.header.stamp = self.get_clock().now().to_msg()
         response.point.point.x = float(x)
         response.point.point.y = float(y)
         response.point.point.z = float(z)
+        self.get_logger().info(f'{request.camera} ({u:.3f}, {v:.3f}): {response.distance:.2f} m away, '
+                               f'+-{response.error:.2f} m, at ({x:.2f}, {y:.2f}, {z:.2f}) in {odom_frame}')
         return response
 
-    def locate(self, request):
-        """Return (camera frame, point in it)."""
-        if request.camera not in HEAD_CAMERAS and request.camera != GRIPPER_CAMERA:
-            raise LookupFailed(f"Unknown camera '{request.camera}'")
-        info = self.get_latest(f'{request.camera}_info')
-        if info is None:
-            raise LookupFailed(f'No camera info from {request.camera}: it is not running or not calibrated')
-        if not info.width or not info.height or not info.k[0]:
-            raise LookupFailed(f'{request.camera} is not calibrated')
-
-        u, v = request.u, request.v
-        if request.normalized:
-            u, v = u * info.width, v * info.height
-        if not (0 <= u <= info.width and 0 <= v <= info.height):
-            raise LookupFailed(f'Pixel ({u:.0f}, {v:.0f}) is outside the image')
+    def depth_map(self, request, response):
         try:
-            ray = pixel_to_ray(u, v, info)
+            columns, rows = request.columns, request.rows
+            if not 0 < columns * rows <= MAX_DEPTH_MAP_CELLS:
+                raise LookupFailed(f'The map must have 1 to {MAX_DEPTH_MAP_CELLS} cells')
+            v, u = np.mgrid[:rows, :columns]
+            uv = np.stack([(u.ravel() + 0.5) / columns, (v.ravel() + 0.5) / rows], axis=1)
+            _, _, distances, errors = self.locate(request.camera, self.camera_info(request.camera), uv)
+        except LookupFailed as e:
+            response.success, response.message = False, str(e)
+            return response
+        distances[distances > self.get_parameter('max_distance').value] = np.nan
+        response.success = True
+        # 2 cm is the least that is not "no depth". Errors are rounded up.
+        response.distance = np.nan_to_num(np.clip(np.round(distances / 0.02), 1, 255)).astype(np.uint8).tobytes()
+        response.error = np.nan_to_num(np.clip(np.ceil(errors * 100), 0, 255)).astype(np.uint8).tobytes()
+        return response
+
+    def camera_info(self, camera):
+        if camera not in HEAD_CAMERAS and camera != GRIPPER_CAMERA:
+            raise LookupFailed(f"Unknown camera '{camera}'")
+        info = self.get_latest(f'{camera}_info')
+        if info is None:
+            raise LookupFailed(f'No camera info from {camera}: it is not running or not calibrated')
+        if not info.width or not info.height or not info.k[0]:
+            raise LookupFailed(f'{camera} is not calibrated')
+        return info
+
+    def locate(self, camera, info, uv):
+        """
+        Find what is at (N, 2) points of a camera's image, given as fractions of its size.
+
+        Returns (frame, points in it, distances from the camera, errors), NaN where there is none.
+        """
+        try:
+            rays = pixels_to_rays(uv * (info.width, info.height), info)
         except ValueError as e:
             raise LookupFailed(str(e))
+        if camera == GRIPPER_CAMERA:
+            points, errors = self.locate_in_depth_image(uv, rays)
+            return info.header.frame_id, points, np.linalg.norm(points, axis=1), errors
 
-        if request.camera == GRIPPER_CAMERA:
-            point = self.locate_in_depth_image(u / info.width, v / info.height, ray)
-        else:
-            point = self.locate_in_lidar(ray, info.header.frame_id)
-        if point is None:
-            raise LookupFailed('No depth at that point. Try another spot on the object')
-        return info.header.frame_id, point
+        frame, pose = info.header.frame_id, np.eye(4)
+        if camera in self.to_center_camera:
+            frame, pose = VisionFrames.camera_frame('center'), self.to_center_camera[camera]
+        cloud = transform_points(np.linalg.inv(pose), self.lidar_points(frame))
+        distances, errors = surfaces_along_rays(
+            cloud, rays, self.get_parameter('search_radii_deg').value,
+            self.get_parameter('angular_error_deg').value)
+        points = rays / np.linalg.norm(rays, axis=1, keepdims=True) * distances[:, None]
+        return frame, transform_points(pose, points), distances, errors
 
-    def locate_in_lidar(self, ray, camera_frame):
+    def lidar_points(self, frame):
+        """Return the latest returns of both lidars in `frame`."""
         clouds = []
         for lidar in LIDARS:
             data = self.get_latest(f'lidar_{lidar}')
@@ -164,14 +235,25 @@ class RGBDLookup(Node):
             points = read_points(cloud, field_names=('x', 'y', 'z'))
             points = np.stack([points['x'], points['y'], points['z']], axis=-1).reshape(-1, 3)
             points = points[np.isfinite(points).all(axis=1)].astype(np.float64)
-            clouds.append(transform_points(
-                self.lookup_matrix(camera_frame, cloud.header.frame_id), points))
+            # Where there was no return, the driver may put a point at the lidar itself.
+            points = points[np.abs(points).max(axis=1) > 1e-3] if len(points) else points
+            clouds.append(transform_points(self.lookup_matrix(frame, cloud.header.frame_id), points))
         if not clouds:
             raise LookupFailed('No lidar data, which the head cameras need for depth')
-        return point_along_ray(np.concatenate(clouds), ray,
-                               self.get_parameter('search_radii_deg').value)
+        return np.concatenate(clouds)
 
-    def locate_in_depth_image(self, u, v, ray):
+    def locate_in_depth_image(self, uv, rays):
+        depth = self.gripper_depth()
+        height, width = depth.shape[:2]
+        points, errors = np.full((len(uv), 3), np.nan), np.full(len(uv), np.nan)
+        for i, ((u, v), ray) in enumerate(zip(uv, rays)):
+            point, error = point_from_depth_image(depth, u * width, v * height, ray)
+            if point is not None:
+                points[i], errors[i] = point, error
+        return points, errors
+
+    def gripper_depth(self):
+        """Return the latest gripper depth image, in mm."""
         png, raw = self.get_latest('gripper_depth_png'), self.get_latest('gripper_depth_raw')
         depth = None
         if png is not None:
@@ -186,8 +268,7 @@ class RGBDLookup(Node):
             raise LookupFailed('No depth images from the gripper camera')
         if depth is None or depth.dtype != np.uint16:
             raise LookupFailed('Could not decode the gripper depth image')
-        height, width = depth.shape[:2]
-        return point_from_depth_image(depth, u * width, v * height, ray)
+        return depth
 
 
 def main():

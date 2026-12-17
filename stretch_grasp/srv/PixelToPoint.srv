@@ -15,3 +15,5 @@ string message
 geometry_msgs/PointStamped point
 # Distance from the camera in meters.
 float32 distance
+# Roughly how far off `point` may be, in meters.
+float32 error
