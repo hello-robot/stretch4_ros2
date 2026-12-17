@@ -34,10 +34,12 @@ class PregraspPlan:
 class PregraspPlanner:
     """Plan pre-grasp poses with stretch4_kinematics."""
 
-    def __init__(self, standoff=0.15, nominal_arm=0.2, pitches=(0.35, 0.0, 0.8, 1.2),
-                 min_height=0.05, min_target_distance=0.3, use_calibrated_urdf=True):
+    def __init__(self, standoff=0.15, nominal_arm=0.275, arm_tolerance=0.05,
+                 pitches=(0.35, 0.0, 0.8, 1.2), min_height=0.05, min_target_distance=0.3,
+                 use_calibrated_urdf=True):
         self.standoff = standoff
         self.nominal_arm = nominal_arm
+        self.arm_tolerance = arm_tolerance
         self.pitches = tuple(pitches)
         self.min_height = min_height
         self.min_target_distance = min_target_distance
@@ -90,7 +92,8 @@ class PregraspPlanner:
                    if self.pregrasp_pose(target, heading, p).translation[2] >= self.min_height]
 
         in_place = self.plan_in_place(target, heading, pitches)
-        if in_place is not None:
+        # Drive up rather than reach far, to leave the arm room to close in on the object.
+        if in_place is not None and in_place.joints['arm'] <= self.nominal_arm + self.arm_tolerance:
             return in_place
 
         for pitch in pitches:
@@ -104,6 +107,8 @@ class PregraspPlanner:
                 turn, joints = solution
                 return PregraspPlan(compose_2d(base, (0.0, 0.0, turn)), heading, pitch, joints, drives=True)
 
+        if in_place is not None:
+            return in_place
         raise PlanningError(f'The gripper cannot reach an object at a height of {target[2]:.2f} m')
 
     @staticmethod

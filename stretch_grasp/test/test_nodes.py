@@ -102,6 +102,8 @@ class FakeRobot(Node):
         self.monitor_active = True
         self.nav_goals = []
         self.events = []
+        self.speeds = {}            # last speed asked of each joint
+        self.max_twist = (0.0, 0.0)  # fastest the base was driven and turned
 
     def monitor_state(self, _, response):
         response.current_state.id = 3 if self.monitor_active else 2
@@ -110,6 +112,8 @@ class FakeRobot(Node):
     def on_twist(self, message, monitored):
         if any((message.linear.x, message.linear.y, message.angular.z)):
             self.topics_used.add('monitored' if monitored else 'direct')
+        self.max_twist = (max(self.max_twist[0], math.hypot(message.linear.x, message.linear.y)),
+                          max(self.max_twist[1], abs(message.angular.z)))
         if monitored and self.base[0] > self.max_x:
             message = Twist()
         self.twist = (message, time.monotonic())
@@ -135,6 +139,7 @@ class FakeRobot(Node):
         assert all(self.get_parameter(f'joint_mode.{n}').value == 'position'
                    for n in trajectory.joint_names)
         self.events.append(('arm', tuple(trajectory.joint_names), self.base))
+        self.speeds.update(zip(trajectory.joint_names, trajectory.points[0].velocities, strict=True))
         for _ in range(10):
             time.sleep(0.02)
             if handle.is_cancel_requested:
@@ -172,7 +177,7 @@ class Rig:
         self.robot = FakeRobot()
         self.server = PregraspServer(parameter_overrides=[
             Parameter('use_calibrated_urdf', value=False),
-            Parameter('max_linear_speed', value=0.6), Parameter('max_angular_speed', value=1.5)])
+            Parameter('linear_speed', value=0.6), Parameter('turn_speed', value=1.5)])
         self.lookup = RGBDLookup()
         self.client = Node('client')
         self.action = ActionClient(self.client, MoveToPregrasp, '/stretch_grasp/move_to_pregrasp')
@@ -234,7 +239,7 @@ def rig(running):
     return running
 
 
-NEAR, FAR = (1.4, 0.5, 0.8), (2.3, 1.2, 0.75)
+NEAR, REACHABLE, FAR = (1.2, 0.5, 0.8), (1.5, 0.5, 0.8), (2.3, 1.2, 0.75)
 
 
 def test_reach_in_place(rig):
@@ -242,6 +247,31 @@ def test_reach_in_place(rig):
     assert outcome.result.success, outcome.result.message
     assert rig.gripper_error(NEAR) < 0.03
     assert rig.robot.base[:2] == pytest.approx((0.5, 0.2), abs=0.01)
+
+
+def test_drives_up_instead_of_reaching_far(rig):
+    outcome = rig.run(REACHABLE)
+    assert outcome.result.success, outcome.result.message
+    assert rig.gripper_error(REACHABLE) < 0.03
+    assert rig.robot.joints['arm_joint'] == pytest.approx(0.275, abs=0.04)
+
+
+@pytest.mark.parametrize('speeds, expected', [
+    ({}, (0.6, 1.5, 0.53)),  # the parameters
+    ({'linear_speed': 0.15, 'turn_speed': 0.5, 'wrist_speed': 1.4}, (0.15, 0.5, 1.4))])
+def test_speed_limits(rig, speeds, expected):
+    outcome = rig.run(REACHABLE, **speeds)
+    assert outcome.result.success, outcome.result.message
+    linear, turn, wrist = expected
+    assert rig.robot.speeds == {
+        n: pytest.approx(wrist if 'wrist' in n else linear) for n in JOINTS}
+    assert rig.robot.max_twist[0] <= linear + 1e-6 and rig.robot.max_twist[1] <= turn + 1e-6
+
+
+def test_refuses_a_bad_speed(rig):
+    outcome = rig.run(NEAR, linear_speed=-0.1)
+    assert not outcome.result.success and 'linear_speed' in outcome.result.message
+    assert rig.robot.events == []
 
 
 def test_drive_without_nav2_through_the_collision_monitor(rig):

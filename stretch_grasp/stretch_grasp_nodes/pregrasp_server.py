@@ -2,7 +2,7 @@
 """
 Action server that moves the robot to a pre-grasp pose in front of a point.
 
-If the arm can reach from where the robot stands, the base only turns. Otherwise the base
+If the object is within about half the arm's reach, the base only turns. Otherwise the base
 drives to a staging pose a little short of the final one, raises the arm there, then goes
 straight in, so the gripper does not rise up into the edge of a table. The drive to the
 staging pose is Nav2's with `use_nav2`, and a straight line otherwise.
@@ -50,8 +50,9 @@ from stretch_grasp_nodes.planner import PlanningError, PregraspPlanner
 BASE_FRAME = 'base_footprint'
 CONTROL_PERIOD = 0.05   # s; the driver stops the base after 0.5 s without a command
 STALE_AFTER = 1.0       # s
-# Slow guesses at joint speeds, only used to tell the driver how long a motion may take.
-JOINT_SPEEDS = {'lift': 0.08, 'arm': 0.08, 'wrist_yaw': 0.6, 'wrist_pitch': 0.6, 'wrist_roll': 0.6}
+# The goal field and parameter that limits each joint's speed.
+JOINT_SPEEDS = {'lift': 'linear_speed', 'arm': 'linear_speed',
+                'wrist_yaw': 'wrist_speed', 'wrist_pitch': 'wrist_speed', 'wrist_roll': 'wrist_speed'}
 POSITION_TOLERANCE = 0.02  # m
 ANGLE_TOLERANCE = 0.015    # rad
 
@@ -78,11 +79,13 @@ class PregraspServer(Node):
         self.declare_parameter('use_calibrated_urdf', True)
         self.declare_parameter('standoff', 0.15)             # m, gripper to object
         self.declare_parameter('pitches', [0.35, 0.0, 0.8, 1.2])  # rad, down, in order of preference
-        self.declare_parameter('nominal_arm', 0.2)           # m, arm extension when driving up
+        self.declare_parameter('nominal_arm', 0.275)         # m, arm extension when driving up
+        self.declare_parameter('arm_tolerance', 0.05)        # m beyond that, to save driving up
         self.declare_parameter('staging_distance', 0.3)      # m, final approach with the arm raised
         self.declare_parameter('max_straight_drive', 2.5)    # m, without Nav2
-        self.declare_parameter('max_linear_speed', 0.15)     # m/s
-        self.declare_parameter('max_angular_speed', 0.3)     # rad/s
+        self.declare_parameter('linear_speed', 0.056)        # m/s, base, lift and arm
+        self.declare_parameter('turn_speed', 0.2)            # rad/s, base
+        self.declare_parameter('wrist_speed', 0.53)          # rad/s
         self.declare_parameter('nav2_timeout', 120.0)        # s
         self.declare_parameter('odom_frame', 'wheel_odom')
         self.declare_parameter('map_frame', 'map')
@@ -96,6 +99,7 @@ class PregraspServer(Node):
         self.planner = PregraspPlanner(
             standoff=self.param('standoff'),
             nominal_arm=self.param('nominal_arm'),
+            arm_tolerance=self.param('arm_tolerance'),
             pitches=self.param('pitches'),
             use_calibrated_urdf=self.param('use_calibrated_urdf'),
         )
@@ -234,11 +238,20 @@ class PregraspServer(Node):
             return self.param(name)
         return value == MoveToPregrasp.Goal.ENABLE
 
+    def speed_limits(self, goal):
+        speeds = {}
+        for name in ('linear_speed', 'turn_speed', 'wrist_speed'):
+            speeds[name] = getattr(goal, name) or self.param(name)
+            if not (math.isfinite(speeds[name]) and speeds[name] > 0):
+                raise PregraspFailed(f'{name} must be positive')
+        return speeds
+
     def move_to_pregrasp(self, goal, result):
         self.odom_frame = self.param('odom_frame')
         use_nav2 = self.option(goal.use_nav2, 'use_nav2')
         use_avoidance = self.option(goal.use_obstacle_avoidance, 'use_obstacle_avoidance')
         staging_distance = self.param('staging_distance')
+        self.speeds = self.speed_limits(goal)
 
         self.stage('planning')
         self.check_robot()
@@ -428,13 +441,15 @@ class PregraspServer(Node):
             raise
 
     def move_joints(self, targets):
-        duration = max(abs(position - self.joints[name]) / JOINT_SPEEDS[name]
-                       for name, position in targets.items())
-        duration = max(duration, 1.0)
+        speeds = {name: self.speeds[JOINT_SPEEDS[name]] for name in targets}
+        # The driver goes by the velocities; the duration only tells it when to give up.
+        duration = 1.0 + max(abs(position - self.joints[name]) / speeds[name]
+                             for name, position in targets.items())
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = [f'{name}_joint' for name in targets]
         goal.trajectory.points = [JointTrajectoryPoint(
             positions=[float(p) for p in targets.values()],
+            velocities=[float(v) for v in speeds.values()],
             time_from_start=Duration(seconds=duration).to_msg())]
         outcome = self.run_action(self.trajectory_client, goal, duration + 35.0, 'The arm')
         if (outcome.status != GoalStatus.STATUS_SUCCEEDED
@@ -464,7 +479,7 @@ class PregraspServer(Node):
         Raises Blocked if it stops getting closer, as it does when the collision monitor
         holds it back.
         """
-        max_linear, max_angular = self.param('max_linear_speed'), self.param('max_angular_speed')
+        max_linear, max_angular = self.speeds['linear_speed'], self.speeds['turn_speed']
         ramp = 0.0
         turning = True
         best, best_time = math.inf, time.monotonic()
