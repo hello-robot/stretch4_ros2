@@ -1,5 +1,4 @@
 import time
-from collections import deque
 
 import cv2
 import numpy as np
@@ -133,22 +132,11 @@ def create_timestamp(epoch_seconds:float):
     return stamp
 
 
-class DeviceClockOffset:
-    """Maps Luxonis frame timestamps onto the ROS system clock.
+def monotonic_to_system_time(timestamp: float) -> float:
+    """Maps Luxonis timestamps onto the ROS system clock.
 
-    Device timing is kept because it is far steadier than host arrival time; it is
-    only shifted onto the system clock.
+    DepthAI already syncs them to this computer's monotonic clock, so the offset is known exactly. Do not
+    estimate it from when frames arrive: that adds the camera's latency (41 ms for the head cameras, 70 ms
+    for the gripper camera) to every stamp, which puts images out of step with the lidars and joint states.
     """
-
-    def __init__(self, window: int = 300):
-        self._candidates = deque(maxlen=window)
-
-    def to_ros(self, device_seconds: float, system_seconds: float | None = None) -> float:
-        if system_seconds is None:
-            system_seconds = time.time()
-        candidate = system_seconds - device_seconds
-        if abs(candidate) < 1.0:
-            # Already on the system clock, leave it alone.
-            return device_seconds
-        self._candidates.append(candidate)
-        return device_seconds + min(self._candidates)
+    return timestamp + (time.time() - time.monotonic())
