@@ -7,5 +7,6 @@ from .transforms_bridge import tf_stream, tf_stream_blocking, TransformsFrame
 from .camera_info_bridge import camera_info_stream, camera_info_stream_blocking, CameraInfoFrame
 from .imu_bridge import imu_stream, imu_stream_blocking, ImuFrame
 from .stream_manager import StreamManager
+from .topic_launcher import TopicLauncher
 
 from .known_topics import *
