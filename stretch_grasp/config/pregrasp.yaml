@@ -1,0 +1,15 @@
+# Parameters of the pre-grasp action server. use_nav2 and use_obstacle_avoidance are set by the
+# launch file, and each goal can override them.
+/stretch_grasp:
+  ros__parameters:
+    standoff: 0.15            # m between the grasp center and the object
+    pitches: [0.35, 0.0, 0.8, 1.2]  # rad the gripper may point down, in order of preference
+    nominal_arm: 0.275        # m the arm extends by when the base drives up; half of its 0.55 m
+    arm_tolerance: 0.05       # m beyond nominal_arm it may extend to save driving up
+    staging_distance: 0.3     # m driven with the arm raised, at the end of a drive
+    max_straight_drive: 2.5   # m, the furthest it drives without Nav2
+    min_clearance: 0.1        # m it keeps from obstacles ahead, with obstacle avoidance
+    # Speeds, for goals that do not set their own. These match web teleop's slow profile.
+    linear_speed: 0.056       # m/s, of the base, lift and arm
+    turn_speed: 0.2           # rad/s, of the base
+    wrist_speed: 0.53         # rad/s
