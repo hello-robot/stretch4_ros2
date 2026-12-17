@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from enum import Enum
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage, Image, CameraInfo
+from scipy.constants import g as STANDARD_GRAVITY
+from scipy.spatial.transform import Rotation
+from sensor_msgs.msg import CompressedImage, Image, CameraInfo, Imu
 import ros2_numpy
 import numpy as np
 import cv2
@@ -38,15 +40,16 @@ from stretch4_body.subsystem.cameras import (
 )
 
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 
 from stretch_python_bridge import compressed_format_with_sequence
 
 from stretch_core.vision.rectify import CameraRectifier
 from stretch_core.vision.ros_messages import (
     COMPRESSED_DEPTH_FORMAT,
-    DeviceClockOffset,
     compressed_depth_payload,
     create_timestamp,
+    monotonic_to_system_time,
 )
 from stretch_core.vision.stereo_rectify import StereoRectifier
 from stretch_core.vision.vision_topics import (
@@ -143,10 +146,6 @@ class LuxonisCameraNode(Node):
         self.stereo_max_rate = float(self.get_parameter('stereo_max_rate').value)
         self.stereo_next_t = None
 
-        # The device clock is shared by every camera on the device, so one offset estimator
-        # serves them all and sees more samples than a per-camera one would.
-        self.clock_offset = DeviceClockOffset() if self.use_system_timestamp else None
-
         # Publishers and camera info caches
         self.publishers_topics = {}
         self.compressed_publishers = {}
@@ -225,6 +224,9 @@ class LuxonisCameraNode(Node):
             self.info_publishers['stereo'] = self.create_publisher(
                 CameraInfo, VisionTopics.gripper_camera_info('stereo'), self.sensor_qos)
             self.camera_info['stereo'] = self.camera_info['right'] # share right camera info for depth
+
+            self.imu_publisher = self.create_publisher(
+                Imu, VisionTopics.gripper_imu(), QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT))
                 
         else:
             self.get_logger().info("Configuring node for Head Cameras Mode")
@@ -444,8 +446,8 @@ class LuxonisCameraNode(Node):
 
     def create_stamp(self, device_seconds: float):
         """The frame's timestamp as a ROS Time, on the system clock unless asked otherwise."""
-        if self.clock_offset is not None:
-            device_seconds = self.clock_offset.to_ros(device_seconds)
+        if self.use_system_timestamp:
+            device_seconds = monotonic_to_system_time(device_seconds)
         return create_timestamp(device_seconds)
 
     def decode_if_needed(self, img_frame):
@@ -569,13 +571,28 @@ class LuxonisCameraNode(Node):
         info_msg.header.frame_id = frame_id
         self.info_publishers['stereo'].publish(info_msg)
 
+    def publish_imu(self, sample: ImuSample):
+        """Publishes one reading of the gripper camera's IMU, if something is subscribed. Runs on a driver thread."""
+        if not self.running or self.imu_publisher.get_subscription_count() == 0:
+            return
+        msg = Imu()
+        msg.header.stamp = self.create_stamp(sample.timestamp)
+        msg.header.frame_id = VisionFrames.gripper_camera_frame('right')  # Its axes are those of the optical frame.
+        msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w = sample.orientation.tolist()
+        msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = sample.angular_velocity.tolist()
+        # ROS expects gravity to be included (REP 145), and the IMU has already removed it.
+        gravity = Rotation.from_quat(sample.orientation).inv().apply([0.0, 0.0, STANDARD_GRAVITY])
+        acceleration = sample.linear_acceleration + gravity
+        msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = acceleration.tolist()
+        self.imu_publisher.publish(msg)
+
     def publish_gripper_frames(self):
         self.get_logger().info(f"Starting Gripper Camera Stream (compressed={self.use_compressed})...")
 
         # is_run_pipeline=False keeps frames exactly as the camera produced them: no decode, no
         # rotation, no extra full-frame copy. Anything that needs raw pixels decodes on demand below.
         stream_gripper = stream_gripper_camera_compressed if self.use_compressed else stream_gripper_camera
-        generator = stream_gripper(is_rotate=False, is_run_pipeline=False)
+        generator = stream_gripper(is_rotate=False, is_run_pipeline=False, on_imu=self.publish_imu)
 
         for synced_frame in generator:
             if not self.running or not rclpy.ok():

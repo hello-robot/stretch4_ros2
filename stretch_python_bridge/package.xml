@@ -14,6 +14,7 @@
   <depend>ros2_numpy</depend>
   <depend>python3-scipy</depend>
   <depend>stretch_core</depend>
+  <exec_depend>ros2launch</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>
