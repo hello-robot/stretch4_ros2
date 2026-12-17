@@ -1,0 +1,425 @@
+"""Tests of the nodes against a fake robot. Nothing here can reach a real one."""
+
+import math
+import os
+import threading
+import time
+
+# Before rclpy: a running robot on the usual domain must not hear these commands.
+os.environ['ROS_DOMAIN_ID'] = '87'
+os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
+
+from action_msgs.msg import GoalStatus  # noqa: E402
+from control_msgs.action import FollowJointTrajectory  # noqa: E402
+import cv2  # noqa: E402
+from geometry_msgs.msg import TransformStamped, Twist  # noqa: E402
+from lifecycle_msgs.srv import GetState  # noqa: E402
+from nav2_msgs.action import NavigateToPose  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+import rclpy  # noqa: E402
+from rclpy.action import ActionClient, ActionServer, CancelResponse  # noqa: E402
+from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
+from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.node import Node  # noqa: E402
+from rclpy.parameter import Parameter  # noqa: E402
+from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile  # noqa: E402
+from sensor_msgs.msg import CameraInfo, CompressedImage, JointState, PointCloud2, PointField  # noqa: E402
+from sensor_msgs_py.point_cloud2 import create_cloud  # noqa: E402
+from std_msgs.msg import Bool, Header  # noqa: E402
+from stretch4_kinematics import StretchJointPositions  # noqa: E402
+import tf2_ros  # noqa: E402
+
+from stretch_core.vision.vision_topics import VisionTopics  # noqa: E402
+from stretch_grasp.action import MoveToPregrasp  # noqa: E402
+from stretch_grasp.srv import PixelToPoint  # noqa: E402
+from stretch_grasp_nodes.geometry import compose_2d  # noqa: E402
+from stretch_grasp_nodes.planner import GRASP_FRAME  # noqa: E402
+from stretch_grasp_nodes.pregrasp_server import PregraspServer  # noqa: E402
+from stretch_grasp_nodes.rgbd_lookup import RGBDLookup  # noqa: E402
+
+JOINTS = ['lift_joint', 'arm_joint', 'wrist_yaw_joint', 'wrist_pitch_joint', 'wrist_roll_joint']
+PERIOD = 0.02
+MAP_TO_ODOM = (3.0, -1.0, 0.7)
+ENABLE, DISABLE = MoveToPregrasp.Goal.ENABLE, MoveToPregrasp.Goal.DISABLE
+
+
+def transform(parent, child, pose=(0.0, 0.0, 0.0), z=0.0, stamp=None):
+    message = TransformStamped()
+    message.header.frame_id, message.child_frame_id = parent, child
+    if stamp is not None:
+        message.header.stamp = stamp
+    message.transform.translation.x, message.transform.translation.y = float(pose[0]), float(pose[1])
+    message.transform.translation.z = z
+    message.transform.rotation.z = math.sin(pose[2] / 2)
+    message.transform.rotation.w = math.cos(pose[2] / 2)
+    return message
+
+
+class FakeRobot(Node):
+    """The driver, collision monitor, Nav2 and sensors, as far as the nodes can tell."""
+
+    def __init__(self):
+        super().__init__('stretch_driver')
+        self.declare_parameter('mode', 'active')
+        for joint in JOINTS:
+            self.declare_parameter(f'joint_mode.{joint}', 'velocity')
+        group = ReentrantCallbackGroup()
+        self.reset()
+        self.tf = tf2_ros.TransformBroadcaster(self)
+        self.static_tf = tf2_ros.StaticTransformBroadcaster(self)
+        camera = transform('base_footprint', 'camera')  # x right, y down, z forward, 1 m up
+        camera.transform.translation.z = 1.0
+        q = camera.transform.rotation
+        q.x, q.y, q.z, q.w = -0.5, 0.5, -0.5, 0.5
+        self.static_tf.sendTransform([
+            camera, transform('map', 'wheel_odom', MAP_TO_ODOM),
+            transform('base_footprint', 'lidar_left_link', z=0.5),
+        ])
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.homed_pub = self.create_publisher(Bool, '/is_homed', latched)
+        self.homed_pub.publish(Bool(data=True))
+        self.runstop_pub = self.create_publisher(Bool, '/is_runstopped', latched)
+        self.joint_pub = self.create_publisher(JointState, '/joint_states', 1)
+        self.create_subscription(Twist, '/cmd_vel', lambda m: self.on_twist(m, False), 1)
+        self.create_subscription(Twist, '/cmd_vel_nav', lambda m: self.on_twist(m, True), 1)
+        self.create_service(GetState, '/collision_monitor/get_state', self.monitor_state)
+        self.arm = ActionServer(
+            self, FollowJointTrajectory, '/follow_joint_trajectory', self.move_arm,
+            callback_group=group, cancel_callback=lambda _: CancelResponse.ACCEPT)
+        self.nav2 = ActionServer(
+            self, NavigateToPose, '/navigate_to_pose', self.navigate,
+            callback_group=group, cancel_callback=lambda _: CancelResponse.ACCEPT)
+        self.create_timer(PERIOD, self.step, callback_group=group)
+
+    def reset(self):
+        self.base = (0.5, 0.2, 0.4)
+        self.joints = dict(zip(JOINTS, [0.4, 0.1, 1.0, 0.0, 0.0]))
+        self.twist = (Twist(), 0.0)
+        self.topics_used = set()
+        self.max_x = math.inf       # where the collision monitor stops the base, in odometry x
+        self.monitor_active = True
+        self.nav_goals = []
+        self.events = []
+
+    def monitor_state(self, _, response):
+        response.current_state.id = 3 if self.monitor_active else 2
+        return response
+
+    def on_twist(self, message, monitored):
+        if any((message.linear.x, message.linear.y, message.angular.z)):
+            self.topics_used.add('monitored' if monitored else 'direct')
+        if monitored and self.base[0] > self.max_x:
+            message = Twist()
+        self.twist = (message, time.monotonic())
+
+    def step(self):
+        twist, stamp = self.twist
+        if time.monotonic() - stamp < 0.5:
+            self.base = compose_2d(self.base, (
+                twist.linear.x * PERIOD, twist.linear.y * PERIOD, twist.angular.z * PERIOD))
+        now = self.get_clock().now().to_msg()
+        self.tf.sendTransform(transform('wheel_odom', 'base_footprint', self.base, stamp=now))
+        names, positions = [], []
+        for name, position in self.joints.items():
+            links = [f'arm_l{i}_joint' for i in range(1, 5)] if name == 'arm_joint' else [name]
+            names += links
+            positions += [position / len(links)] * len(links)
+        message = JointState(name=names, position=positions)
+        message.header.stamp = now
+        self.joint_pub.publish(message)
+
+    def move_arm(self, handle):
+        trajectory = handle.request.trajectory
+        assert all(self.get_parameter(f'joint_mode.{n}').value == 'position'
+                   for n in trajectory.joint_names)
+        self.events.append(('arm', tuple(trajectory.joint_names), self.base))
+        for _ in range(10):
+            time.sleep(0.02)
+            if handle.is_cancel_requested:
+                self.events.append(('arm canceled',))
+                handle.canceled()
+                return FollowJointTrajectory.Result()
+        self.joints.update(zip(trajectory.joint_names, trajectory.points[0].positions))
+        time.sleep(0.05)
+        handle.succeed()
+        return FollowJointTrajectory.Result()
+
+    def navigate(self, handle):
+        pose = handle.request.pose.pose
+        self.nav_goals.append(handle.request.pose.header.frame_id)
+        goal = (pose.position.x, pose.position.y, 2 * math.atan2(pose.orientation.z, pose.orientation.w))
+        time.sleep(0.3)
+        if handle.is_cancel_requested:
+            self.events.append(('nav canceled',))
+            handle.canceled()
+            return NavigateToPose.Result()
+        # Undo map -> odom, and stop as far off as Nav2's goal tolerance allows.
+        mx, my, myaw = MAP_TO_ODOM
+        inverse = compose_2d((0, 0, -myaw), (-mx, -my, 0))
+        self.base = compose_2d(compose_2d(inverse, goal), (0.15, 0.12, 0.25))
+        time.sleep(0.1)
+        handle.succeed()
+        return NavigateToPose.Result()
+
+
+class Rig:
+    """The fake robot, the nodes under test and a client, all spinning."""
+
+    def __init__(self):
+        rclpy.init()
+        self.robot = FakeRobot()
+        self.server = PregraspServer(parameter_overrides=[
+            Parameter('use_calibrated_urdf', value=False),
+            Parameter('max_linear_speed', value=0.6), Parameter('max_angular_speed', value=1.5)])
+        self.lookup = RGBDLookup()
+        self.client = Node('client')
+        self.action = ActionClient(self.client, MoveToPregrasp, '/stretch_grasp/move_to_pregrasp')
+        self.executor = MultiThreadedExecutor(num_threads=12)
+        for node in (self.robot, self.server, self.lookup, self.client):
+            self.executor.add_node(node)
+        self.thread = threading.Thread(target=self.executor.spin, daemon=True)
+        self.thread.start()
+        assert self.action.wait_for_server(timeout_sec=10.0)
+        time.sleep(0.5)
+
+    def close(self):
+        self.executor.shutdown()
+        rclpy.shutdown()
+        self.thread.join(timeout=5.0)
+
+    @staticmethod
+    def wait(future, timeout=40.0):
+        deadline = time.monotonic() + timeout
+        while not future.done():
+            assert time.monotonic() < deadline, 'timed out'
+            time.sleep(0.01)
+        return future.result()
+
+    def send(self, target, stages=None, **options):
+        goal = MoveToPregrasp.Goal(**options)
+        goal.target.header.frame_id = 'wheel_odom'
+        goal.target.point.x, goal.target.point.y, goal.target.point.z = target
+        feedback = (lambda m: stages.append(m.feedback.stage)) if stages is not None else None
+        return self.wait(self.action.send_goal_async(goal, feedback_callback=feedback))
+
+    def run(self, target, **options):
+        return self.wait(self.send(target, **options).get_result_async())
+
+    def gripper_error(self, target):
+        """How far the point `standoff` ahead of the gripper is from the target."""
+        q = {n[:-len('_joint')]: p for n, p in self.robot.joints.items()}
+        grasp = self.server.planner.kinematics.forward(StretchJointPositions(**q), GRASP_FRAME)
+        tip = grasp.translation + self.server.planner.standoff * grasp.rotation[:, 0]
+        x, y, _ = compose_2d(self.robot.base, (tip[0], tip[1], 0.0))
+        return float(np.linalg.norm(np.array([x, y, tip[2]]) - target))
+
+
+@pytest.fixture(scope='module')
+def running():
+    rig = Rig()
+    yield rig
+    rig.close()
+
+
+@pytest.fixture
+def rig(running):
+    running.robot.reset()
+    running.robot.homed_pub.publish(Bool(data=True))
+    running.robot.runstop_pub.publish(Bool(data=False))
+    running.robot.set_parameters(
+        [Parameter(f'joint_mode.{j}', value='velocity') for j in JOINTS])
+    time.sleep(0.3)
+    return running
+
+
+NEAR, FAR = (1.4, 0.5, 0.8), (2.3, 1.2, 0.75)
+
+
+def test_reach_in_place(rig):
+    outcome = rig.run(NEAR)
+    assert outcome.result.success, outcome.result.message
+    assert rig.gripper_error(NEAR) < 0.03
+    assert rig.robot.base[:2] == pytest.approx((0.5, 0.2), abs=0.01)
+
+
+def test_drive_without_nav2_through_the_collision_monitor(rig):
+    outcome = rig.run(FAR)
+    assert outcome.result.success, outcome.result.message
+    assert outcome.status == GoalStatus.STATUS_SUCCEEDED
+    assert rig.gripper_error(FAR) < 0.03
+    assert rig.robot.topics_used == {'monitored'}
+    assert rig.robot.nav_goals == []
+    # Retracted before driving, raised short of the final pose, extended last.
+    retract, raised, *_, extend = [e for e in rig.robot.events if e[0] == 'arm']
+    assert retract[1] == ('arm_joint',) and extend[1] == ('arm_joint',)
+    assert 'lift_joint' in raised[1]
+    assert math.dist(raised[2][:2], extend[2][:2]) == pytest.approx(0.3, abs=0.05)
+
+
+def test_drive_without_avoidance(rig):
+    rig.robot.monitor_active = False
+    outcome = rig.run(FAR, use_obstacle_avoidance=DISABLE)
+    assert outcome.result.success, outcome.result.message
+    assert rig.gripper_error(FAR) < 0.03
+    assert rig.robot.topics_used == {'direct'}
+
+
+def test_drive_with_nav2(rig):
+    far = (4.5, 2.0, 0.75)
+    outcome = rig.run(far, use_nav2=ENABLE)
+    assert outcome.result.success, outcome.result.message
+    assert rig.robot.nav_goals == ['map']
+    assert rig.gripper_error(far) < 0.03
+
+
+def test_refuses_a_long_drive_without_nav2(rig):
+    outcome = rig.run((6.0, 2.0, 0.75))
+    assert not outcome.result.success and 'too far' in outcome.result.message
+    assert rig.robot.events == [] and rig.robot.topics_used == set()
+
+
+def test_refuses_without_an_active_collision_monitor(rig):
+    rig.robot.monitor_active = False
+    outcome = rig.run(FAR)
+    assert not outcome.result.success and 'collision monitor' in outcome.result.message
+    assert rig.robot.events == []
+
+
+def test_blocked_short_of_the_object(rig):
+    rig.robot.max_x = 0.8
+    outcome = rig.run(FAR)
+    assert outcome.status == GoalStatus.STATUS_ABORTED
+    assert 'in the way' in outcome.result.message
+    assert [e[1] for e in rig.robot.events] == [('arm_joint',)]  # only the retraction
+
+
+def test_blocked_within_reach_makes_up_for_it_with_the_arm(rig):
+    rig.robot.max_x = 1.45
+    outcome = rig.run(FAR)
+    assert outcome.result.success, outcome.result.message
+    assert rig.gripper_error(FAR) < 0.03
+
+
+def test_cancel_while_driving(rig):
+    stages = []
+    handle = rig.send(FAR, stages=stages)
+    deadline = time.monotonic() + 20
+    while not rig.robot.topics_used and time.monotonic() < deadline:
+        time.sleep(0.01)
+    second = rig.send(NEAR)
+    assert not second.accepted  # one at a time
+    rig.wait(handle.cancel_goal_async())
+    outcome = rig.wait(handle.get_result_async())
+    assert outcome.status == GoalStatus.STATUS_CANCELED
+    time.sleep(0.1)
+    base = rig.robot.base
+    time.sleep(0.3)
+    assert rig.robot.base == base
+    assert 'driving to the object' in stages
+
+
+@pytest.mark.parametrize('options, event', [
+    ({}, ('arm canceled',)), ({'use_nav2': ENABLE}, ('nav canceled',))])
+def test_cancel_reaches_the_arm_and_nav2(rig, options, event):
+    if options:
+        rig.robot.joints['arm_joint'] = 0.0  # nothing to retract, so navigation comes first
+        time.sleep(0.1)
+    stages = []
+    handle = rig.send(FAR, stages=stages, **options)
+    expected = 'navigating to the object' if options else 'retracting arm'
+    deadline = time.monotonic() + 10
+    while expected not in stages and time.monotonic() < deadline:
+        time.sleep(0.005)
+    time.sleep(0.05)
+    rig.wait(handle.cancel_goal_async())
+    assert rig.wait(handle.get_result_async()).status == GoalStatus.STATUS_CANCELED
+    assert event in rig.robot.events
+
+
+def test_runstop_ends_the_motion(rig):
+    handle = rig.send(FAR)
+    time.sleep(1.5)
+    rig.robot.runstop_pub.publish(Bool(data=True))
+    outcome = rig.wait(handle.get_result_async())
+    assert not outcome.result.success and 'run-stopped' in outcome.result.message
+
+
+def test_refuses_when_not_homed(rig):
+    rig.robot.homed_pub.publish(Bool(data=False))
+    time.sleep(0.2)
+    outcome = rig.run(NEAR)
+    assert not outcome.result.success and 'not homed' in outcome.result.message
+
+
+# ---- pixel lookup ----
+
+def publish_sensors(rig):
+    """Publish a wall 2 m ahead of the robot with a box 1.5 m ahead, in lidar and depth."""
+    node = rig.client
+    if not hasattr(rig, 'sensor_pubs'):
+        rig.sensor_pubs = [node.create_publisher(t, topic, qos_profile_sensor_data) for t, topic in [
+            (PointCloud2, VisionTopics.lidar_points('left')),
+            (CameraInfo, VisionTopics.camera_info('right')),
+            (CameraInfo, VisionTopics.gripper_camera_info('right')),
+            (CompressedImage, VisionTopics.gripper_compressed_depth('stereo'))]]
+        time.sleep(0.5)
+    y, z = np.mgrid[-1:1:0.02, -0.4:1:0.02]
+    wall = np.stack([np.full(y.size, 2.0), y.ravel(), z.ravel()], axis=1)
+    box = (abs(y) < 0.1) & (abs(z - 0.5) < 0.1)  # 0.5 above the lidar is 1 m above the floor
+    points = np.concatenate([wall, np.stack([np.full(box.sum(), 1.5), y[box], z[box]], axis=1)])
+    fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
+              for i, n in enumerate('xyz')]
+    cloud = create_cloud(Header(frame_id='lidar_left_link'), fields, points.astype(np.float32))
+
+    def info(width, height, f):
+        message = CameraInfo(width=width, height=height, distortion_model='plumb_bob', d=[0.0] * 5,
+                             k=[f, 0.0, width / 2, 0.0, f, height / 2, 0.0, 0.0, 1.0])
+        message.header.frame_id = 'camera'
+        return message
+
+    depth = np.full((400, 640), 700, dtype=np.uint16)
+    png = cv2.imencode('.png', depth)[1].tobytes()
+    messages = [cloud, info(1920, 1200, 500.0), info(640, 400, 400.0),
+                CompressedImage(format='16UC1; compressedDepth png', data=bytes(12) + png)]
+    for publisher, message in zip(rig.sensor_pubs, messages):
+        publisher.publish(message)
+    time.sleep(0.2)
+
+
+def pixel_to_point(rig, **request):
+    client = rig.client.create_client(PixelToPoint, '/rgbd_lookup/pixel_to_point')
+    assert client.wait_for_service(timeout_sec=5.0)
+    return rig.wait(client.call_async(PixelToPoint.Request(**request)), 5.0)
+
+
+@pytest.mark.parametrize('request_, expected', [
+    (dict(camera='head_right', u=960.0, v=600.0), (1.5, 0.0, 1.0)),
+    (dict(camera='head_right', u=0.5, v=0.5, normalized=True), (1.5, 0.0, 1.0)),
+    (dict(camera='head_right', u=960.0 + 100, v=600.0), (2.0, -0.4, 1.0)),  # past the box
+    (dict(camera='gripper', u=0.5, v=0.5, normalized=True), (0.7, 0.0, 1.0)),
+])
+def test_pixel_to_point(rig, request_, expected):
+    publish_sensors(rig)
+    response = pixel_to_point(rig, **request_)
+    assert response.success, response.message
+    assert response.point.header.frame_id == 'wheel_odom'
+    x, y, _ = compose_2d(rig.robot.base, (expected[0], expected[1], 0.0))
+    p = response.point.point
+    assert (p.x, p.y, p.z) == pytest.approx((x, y, expected[2]), abs=0.05)
+
+
+def test_pixel_to_point_failures(rig):
+    publish_sensors(rig)
+    for request, reason in [
+        (dict(camera='nose'), 'Unknown camera'),
+        (dict(camera='head_left', u=1.0, v=1.0), 'No camera info'),
+        (dict(camera='head_right', u=5000.0, v=1.0), 'outside'),
+        (dict(camera='head_right', u=1900.0, v=600.0), 'No depth'),
+    ]:
+        response = pixel_to_point(rig, **request)
+        assert not response.success and reason in response.message
+    time.sleep(1.2)
+    response = pixel_to_point(rig, camera='head_right', u=960.0, v=600.0)
+    assert not response.success  # the data is stale now

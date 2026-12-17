@@ -1,0 +1,23 @@
+# Move the robot so its gripper is in front of `target`, pointed at it and ready to grasp.
+
+uint8 DEFAULT=0   # use the server's parameter
+uint8 ENABLE=1
+uint8 DISABLE=2
+
+# A point on the surface of the object, in any TF frame.
+geometry_msgs/PointStamped target
+
+# Drive to the object with Nav2 (needs a map and localization), or in a straight line.
+uint8 use_nav2
+
+# Send the base motion this server drives itself through the collision monitor, which stops
+# the base short of obstacles. Nav2 always avoids obstacles, whatever this is set to.
+uint8 use_obstacle_avoidance
+---
+bool success
+string message
+# Where the grasp center was asked to go.
+geometry_msgs/PoseStamped pregrasp_pose
+---
+# What the robot is doing, e.g. "raising arm".
+string stage

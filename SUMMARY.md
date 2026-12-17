@@ -10,6 +10,8 @@
   * [LICENSE](stretch_deep_perception/LICENSE.md)
 * [stretch\_description](stretch_description/README.md)
   * [LICENSE](stretch_description/LICENSE.md)
+* [stretch\_grasp](stretch_grasp/README.md)
+  * [LICENSE](stretch_grasp/LICENSE.md)
 * [stretch\_nav2](stretch_nav2/README.md)
   * [LICENSE](stretch_nav2/LICENSE.md)
 * [Stretch Python Bridge](stretch_python_bridge/README.md)
