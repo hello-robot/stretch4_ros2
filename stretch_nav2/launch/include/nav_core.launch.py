@@ -35,7 +35,9 @@ def generate_launch_description():
 
     # Error out if the map file does not exist
     def map_file_check(context: LaunchContext):
-        if LaunchConfiguration('use_slam').perform(context):
+        use_slam = LaunchConfiguration('use_slam').perform(context).lower() == 'true'
+        use_loc = LaunchConfiguration('use_localization').perform(context).lower() == 'true'
+        if use_slam or not use_loc:
             return
         map_path = LaunchConfiguration('map').perform(context)
         if not os.path.exists(map_path):

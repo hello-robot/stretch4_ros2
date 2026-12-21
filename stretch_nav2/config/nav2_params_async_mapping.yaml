@@ -1,0 +1,7 @@
+# Overlay for async_mapping.launch.py: Nav2 on a map that is still being built.
+planner_server:
+  ros__parameters:
+    GridBased:
+      # The map is mostly unknown at first: let the planner cross unknown space so goals at the edge
+      # of what has been seen are reachable.
+      allow_unknown: true

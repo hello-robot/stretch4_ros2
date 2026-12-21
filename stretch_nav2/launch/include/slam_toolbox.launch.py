@@ -43,14 +43,19 @@ def generate_launch_description():
     declare_use_lifecycle_manager = DeclareLaunchArgument(
         'use_lifecycle_manager', default_value='false',
         description='Enable bond connection during node activation')
+    declare_slam_mode = DeclareLaunchArgument(
+        'slam_mode', default_value='sync', choices=['sync', 'async'],
+        description='sync processes every scan (offline mapping); '
+                    'async drops scans to stay current (mapping while navigating)')
 
-    start_sync_slam_toolbox_node = LifecycleNode(
+    # Both nodes read the same parameters; slam_mode only picks the executable.
+    start_slam_toolbox_node = LifecycleNode(
         parameters=[
             PathJoinSubstitution([stretch_nav2, 'config/mapper_params_offline.yaml']),
             {'use_lifecycle_manager': use_lifecycle_manager}
         ],
         package='slam_toolbox',
-        executable='sync_slam_toolbox_node',
+        executable=[LaunchConfiguration('slam_mode'), '_slam_toolbox_node'],
         name='slam_toolbox',
         output='screen',
         namespace=''
@@ -58,7 +63,7 @@ def generate_launch_description():
 
     configure_event = EmitEvent(
         event=ChangeState(
-            lifecycle_node_matcher=matches_action(start_sync_slam_toolbox_node),
+            lifecycle_node_matcher=matches_action(start_slam_toolbox_node),
             transition_id=Transition.TRANSITION_CONFIGURE
         ),
         condition=IfCondition(AndSubstitution(autostart, NotSubstitution(use_lifecycle_manager)))
@@ -66,13 +71,13 @@ def generate_launch_description():
 
     activate_event = RegisterEventHandler(
         OnStateTransition(
-            target_lifecycle_node=start_sync_slam_toolbox_node,
+            target_lifecycle_node=start_slam_toolbox_node,
             start_state="configuring",
             goal_state="inactive",
             entities=[
                 LogInfo(msg="[LifecycleLaunch] Slamtoolbox node is activating."),
                 EmitEvent(event=ChangeState(
-                    lifecycle_node_matcher=matches_action(start_sync_slam_toolbox_node),
+                    lifecycle_node_matcher=matches_action(start_slam_toolbox_node),
                     transition_id=Transition.TRANSITION_ACTIVATE
                 ))
             ]
@@ -86,7 +91,8 @@ def generate_launch_description():
     ld.add_action(use_rviz)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_lifecycle_manager)
-    ld.add_action(start_sync_slam_toolbox_node)
+    ld.add_action(declare_slam_mode)
+    ld.add_action(start_slam_toolbox_node)
     ld.add_action(configure_event)
     ld.add_action(activate_event)
 
