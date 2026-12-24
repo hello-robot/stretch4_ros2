@@ -123,7 +123,7 @@ Command topics are in `command_namespace` (by default the node's own namespace).
 | `cmd_vel` (sub) | `geometry_msgs/Twist` | Base velocity. `active` mode. |
 | `cmd_vel_stiff` (sub) | `geometry_msgs/TwistWithCovarianceStamped` | Base velocity and stiffness (0–1) in `covariance[0]`; full stiffness if the covariance's last element is 0. Used by the docking server. `active` mode. |
 | `joy` (sub) | `sensor_msgs/Joy` | Gamepad. `teleop` mode. |
-| `joint_vel` (sub) | `control_msgs/JointJog` | Deprecated; handled by the `joint_jog_converter` node (`deprecated_interfaces:=true`, the default), which forwards it to `joint_velocity_cmd`. Wrist and gripper jogs move by `velocity × duration` (URDF units for the gripper). |
+| `joint_vel` (sub) | `control_msgs/JointJog` | Deprecated; handled by the `joint_jog_converter` node (`deprecated_interfaces:=true`, the default), which forwards it to `joint_velocity_cmd`. Lift, arm and wrist jogs run at `velocity` for `duration`, in `velocity` mode. Gripper jogs move by `velocity × duration` (URDF units). |
 
 ### Services
 
