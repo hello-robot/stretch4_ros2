@@ -54,6 +54,13 @@ class _JointRecorder:
     class _EndOfArm:
         def __init__(self, outer):
             self._outer = outer
+            self.status = {}
+
+        def set_velocity(self, name, v_r, a_r=None):
+            self._outer.commands[f'{name}_joint'] = float(v_r)
+
+        def hold_position(self, name):
+            self._outer.commands[f'{name}_joint'] = 0.0
 
         def move_by(self, name, dx, *_args, **_kwargs):
             self._outer.commands[f'{name}_joint'] = float(dx)
@@ -121,8 +128,6 @@ class JoyToCmdVelNav(Node):
             return 0.0
         if 'gripper' in joint:
             return value / GRIPPER_VELOCITY_SCALE
-        if 'wrist' in joint:
-            return value / self.command_duration
         return value
 
     def publish_stop(self):
