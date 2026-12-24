@@ -9,6 +9,7 @@ import sys
 import stretch4_body.robot.robot_client as rc
 from stretch4_body.core.gamepad_control_mappings import ControlMapping
 from stretch4_body.core.gamepad_teleop import GamePadTeleop
+from stretch4_body.core.velocity_change import HOLD_S
 from stretch4_body.utils.tool_metadata import ToolConfigurationError, get_tool_metadata, is_tool_joint
 import rclpy
 from rclpy.duration import Duration
@@ -33,11 +34,13 @@ from rosgraph_msgs.msg import Clock
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult
 from sensor_msgs.msg import BatteryState, JointState, Joy
 from std_msgs.msg import Bool, String
+from control_msgs.msg import DynamicJointState, InterfaceValue
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from hello_helpers.stretch4_ros_api import Stretch4ROSDriver, spin_until_shutdown
 from hello_helpers.joy_conversion import check_stretch_joy, get_default_gamepad_state, unpack_joy_to_gamepad_state
+from hello_helpers.velocity_change_reason import VelocityChangeReason
 
 
 import tf2_ros
@@ -129,6 +132,10 @@ class StretchDriver(Stretch4ROSDriver):
         self._zeros_sent = {joint: self.ZERO_REPEATS for joint in self.command_joints}
         self._base_zeros_sent = self.ZERO_REPEATS
         self._base_stiffness_sent = 1.0
+
+        # Tells clients when a joint isn't moving at the velocity they asked for, and why
+        self.velocity_changes_pub = self.create_publisher(DynamicJointState, 'velocity_changes', 1)
+        self.unlatched_publishers.append((self.velocity_changes_pub, self.get_velocity_changes))
 
         self.command_publishers = {}
         qos_profile = 10
@@ -875,6 +882,29 @@ class StretchDriver(Stretch4ROSDriver):
         lease_holder_msg.values.append(KeyValue(key="routine_active", value=str(self.robot.routines.status['active_routine'] != 'routine_nop')))
         return lease_holder_msg
 
+
+    def get_velocity_changes(self, robot_status, status_time) -> DynamicJointState:
+        """List the joints that aren't getting the velocity they were asked for. Each has the
+        velocity requested, the velocity sent, and the reason.
+        The list is empty when every joint gets its velocity."""
+        msg = DynamicJointState()
+        msg.header.stamp = status_time
+        changes = robot_status.get('velocity_changes', {})
+        now = self.get_clock().now()
+        for joint, backend in self.joint_backends.items():
+            change = dict(changes.get(backend, {}))
+            limited = self._limited_velocities.get(joint)
+            if limited and now - limited[2] < Duration(seconds=HOLD_S):
+                # The driver lowered the velocity before stretch4_body got it, so only the
+                # driver knows what the client requested
+                change = {'sent': limited[1], 'reason': 'max_speed', **change, 'requested': limited[0]}
+            if change:
+                reason = getattr(VelocityChangeReason, change['reason'].upper(), VelocityChangeReason.UNKNOWN)
+                msg.joint_names.append(joint)
+                msg.interface_values.append(InterfaceValue(
+                    interface_names=['requested', 'sent', 'reason'],
+                    values=[float(change['requested']), float(change['sent']), float(reason)]))
+        return msg
 
     def get_joint_state_diagnostics(self, robot_status, status_time) -> DiagnosticArray:
         joint_state_diagnostics = DiagnosticArray()
