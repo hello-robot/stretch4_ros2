@@ -116,6 +116,7 @@ Command topics are in `command_namespace` (by default the node's own namespace).
 |---|---|---|
 | `joint_states` | `sensor_msgs/JointState` | The command joints (the arm split into its `arm_l1..4_joint` links), the tool's own joints, and `gripper_joint`. |
 | `joint_states_diagnostics` | `diagnostic_msgs/DiagnosticArray` | Per-joint soft limits, at-limit state, homing, runstop, collision. See *Joint position limits* above. |
+| `velocity_changes` | `control_msgs/DynamicJointState` | The joints that aren't getting the velocity asked for right now; empty while all do. See *Velocity feedback* below. |
 | `mode`, `tool`, `sensitivity`, `is_homed`, `is_runstopped` | `std_msgs` | Latched. |
 | `wheel_odom`, `battery` | `nav_msgs/Odometry`, `sensor_msgs/BatteryState` | |
 | `joint_position_cmd` (sub) | `sensor_msgs/JointState` | Position targets, for joints in `position` mode. `active` mode. |
@@ -124,6 +125,36 @@ Command topics are in `command_namespace` (by default the node's own namespace).
 | `cmd_vel_stiff` (sub) | `geometry_msgs/TwistWithCovarianceStamped` | Base velocity and stiffness (0–1) in `covariance[0]`; full stiffness if the covariance's last element is 0. Used by the docking server. `active` mode. |
 | `joy` (sub) | `sensor_msgs/Joy` | Gamepad. `teleop` mode. |
 | `joint_vel` (sub) | `control_msgs/JointJog` | Deprecated; handled by the `joint_jog_converter` node (`deprecated_interfaces:=true`, the default), which forwards it to `joint_velocity_cmd`. Lift, arm and wrist jogs run at `velocity` for `duration`, in `velocity` mode. Gripper jogs move by `velocity × duration` (URDF units). |
+
+#### Velocity feedback
+
+`velocity_changes` says when a joint's velocity is being changed, to what, and why, so a client can adjust the other joints. Each joint in `joint_names` has three values: `requested` and `sent` (m/s or rad/s), and `reason`, a code.
+
+- **A joint is only listed while its velocity is being changed.** It is removed when it gets the velocity you asked for.
+
+| Code | Reason | Meaning |
+|---|---|---|
+| 0 | `UNKNOWN` | A reason this version doesn't know. |
+| 1 | `LIMIT_BRAKE` | Slowed down to stop before the joint limit. |
+| 2 | `MAX_SPEED` | More than the joint's maximum speed was asked for. |
+| 3 | `SELF_COLLISION` | Stopped or refused, to avoid a self collision. |
+| 4 | `TILT` | Stopped because the robot tilts. |
+| 5 | `RUNSTOP` | Stopped or refused by the runstop. |
+| 6 | `WATCHDOG` | Wrist only: no command reached the robot for 1 s. |
+| 7 | `NOT_HOMED` | Refused because the joint isn't homed. |
+
+In Python, `hello_helpers` has the codes and their names:
+
+```python
+from hello_helpers.velocity_change_reason import VelocityChangeReason, get_reason
+
+def on_velocity_changes(msg):  # control_msgs/DynamicJointState
+    for joint, change in zip(msg.joint_names, msg.interface_values):
+        requested, sent, reason = change.values
+        print(f"{joint}: asked {requested}, got {sent}: {get_reason(reason)}")
+        if reason == VelocityChangeReason.SELF_COLLISION:
+            ...
+```
 
 ### Services
 
