@@ -13,7 +13,7 @@ Four differences between the old and new paradigms are handled here:
     joint such as 'gripper_finger_left_joint') rather than 'gripper_joint'.
   * Control mode. Velocity used to be a global driver mode. It is now per joint,
     so this node sets joint_mode.<joint> before forwarding a command: 'velocity' for
-    the ranged joints, and 'position' for the wrists and gripper, whose legacy
+    the lift, arm and wrists, and 'position' for the gripper, whose legacy
     behavior is reproduced with position commands (see below). The driver also
     changes these modes on its own -- selecting the deprecated 'velocity' robot mode
     puts every velocity joint, wrists and gripper included, into velocity mode, which
@@ -24,10 +24,11 @@ Four differences between the old and new paradigms are handled here:
     after which the robot stops. The new driver is designed to command velocities
     indefinitely, so this node runs its own watchdog and publishes a zero velocity
     when the duration expires to mimic the old expected behavior.
-  * End-of-arm joint velocity commands. The deprecated driver handled velocity commands with
-    EndOfArm.move_by commands, moving by the commanded velocity times JointJog.duration (for
-    the gripper, in URDF units, i.e. one finger's). This node reproduces that by sending
-    joint_position_cmds: move_to(pos + duration*v), the gripper's bounded by its joint limits.
+  * Gripper velocity commands. The deprecated driver handled them with EndOfArm.move_by,
+    moving by the commanded velocity times JointJog.duration (in URDF units, i.e. one
+    finger's). This node reproduces that by sending joint_position_cmds:
+    move_to(pos + duration*v), bounded by the gripper's joint limits. The wrists were moved
+    that way too, but now have a velocity mode, so they are forwarded as velocities.
 
 """
 
@@ -52,6 +53,11 @@ from hello_helpers.stretch4_ros_api import spin_until_shutdown
 
 GRIPPER_JOINT = "gripper_joint"
 
+# Added to JointJog.duration before stopping a joint (s). Clients such as keyboard_teleop send a
+# duration equal to their publishing period, so without it a slightly late message lets the stop
+# through first and the joint stutters.
+DURATION_GRACE = 0.05
+
 # Other names the gripper went by: the tools' stretch4_body names and their URDF joints
 # (the Stretch gripper's and the parallel gripper's).
 JOINT_NAME_ALIASES = {
@@ -66,10 +72,6 @@ JOINT_NAME_ALIASES = {
 }
 
 GRIPPER_LIMIT_PARAMS = (f"joint_limit.{GRIPPER_JOINT}.lower", f"joint_limit.{GRIPPER_JOINT}.upper")
-
-# joint_vel carries a displacement rather than a velocity for these, so they are
-# forwarded as absolute positions. See forward_wrist.
-WRIST_JOINTS = ("wrist_yaw_joint", "wrist_pitch_joint", "wrist_roll_joint")
 
 
 class JointJogConverter(Node):
@@ -113,9 +115,9 @@ class JointJogConverter(Node):
         self._pending_lock = threading.Lock()
         self._rejected = {}
 
-        # Track EOA joint states.
-        self._wrist_states = {}
-        self._wrist_state_lock = threading.Lock()
+        # Track the gripper's position.
+        self._gripper_position = None
+        self._gripper_position_lock = threading.Lock()
 
         # The driver's joint_limit.gripper_joint.lower/upper, once known.
         self._gripper_limits = {}
@@ -159,50 +161,48 @@ class JointJogConverter(Node):
 
         self.get_logger().warn(
             f"Deprecation shim active: forwarding {self.input_topic} "
-            f"(control_msgs/JointJog) to {self.output_topic}, and wrist and gripper "
+            f"(control_msgs/JointJog) to {self.output_topic}, and gripper "
             f"commands to {self.position_topic} (both sensor_msgs/JointState). "
             f"Publishers should migrate to {self.output_topic}; this node will be "
             "removed in a future release."
         )
 
-    # --- end of arm joints (moved by a bounded displacement) -----------------
+    # --- gripper (moved by a bounded displacement) ---------------------------
 
     def joint_states_callback(self, msg: JointState):
-        for joint in (*WRIST_JOINTS, GRIPPER_JOINT):
-            try:
-                index = msg.name.index(joint)
-            except ValueError:
-                continue
-            if index < len(msg.position):
-                with self._wrist_state_lock:
-                    self._wrist_states[joint] = msg.position[index]
+        try:
+            index = msg.name.index(GRIPPER_JOINT)
+        except ValueError:
+            return
+        if index < len(msg.position):
+            with self._gripper_position_lock:
+                self._gripper_position = msg.position[index]
 
-    def forward_wrist(self, joint, velocity, duration, original_name):
-        """Reproduce move_by(joint, v * duration) as an absolute position command.
+    def forward_gripper(self, velocity, duration, original_name):
+        """Reproduce move_by(gripper, v * duration) as an absolute position command.
 
         `velocity` is the raw JointJog value and `duration` the message's (clamped)
-        duration in seconds; their product is the displacement (in radians, or the
-        gripper's URDF units). Publishes a target rather than a velocity and arms no
-        watchdog, because move_by moved a bounded amount and stopped. A zero command
-        holds the current position, standing in for the quick_stop the deprecated
-        callback issued. The wrists' joint limits are left to the driver, which
-        enforces joint_limit.<joint>.upper/lower on this topic; the gripper's target is
-        bounded by them instead, as move_by stopped at the end of its range.
+        duration in seconds; their product is the displacement (in URDF units). Publishes
+        a target rather than a velocity and arms no watchdog, because move_by moved a
+        bounded amount and stopped. A zero command holds the current position, standing in
+        for the quick_stop the deprecated callback issued. The target is bounded by the
+        gripper's joint limits, as move_by stopped at the end of its range.
         """
+        joint = GRIPPER_JOINT
         if not self.request_joint_mode(joint, "position", original_name):
             with self._pending_lock:
                 self._pending[joint] = (
-                    lambda j=joint, v=velocity, d=duration, o=original_name:
-                    self.forward_wrist(j, v, d, o)
+                    lambda v=velocity, d=duration, o=original_name:
+                    self.forward_gripper(v, d, o)
                 )
             return
 
-        with self._wrist_state_lock:
-            current = self._wrist_states.get(joint)
+        with self._gripper_position_lock:
+            current = self._gripper_position
 
         if current is None:
             self.log_throttled(
-                f"wrist_no_state_{joint}",
+                f"no_state_{joint}",
                 f"{self.input_topic}: dropping the command for '{original_name}' "
                 f"because no {joint} position has been seen on joint_states yet. "
                 "The old callback moved by a delta, so an absolute target needs one.",
@@ -210,9 +210,7 @@ class JointJogConverter(Node):
             )
             return
 
-        target = current + velocity * duration
-        if joint == GRIPPER_JOINT:
-            target = self._bound_gripper_target(target)
+        target = self._bound_gripper_target(current + velocity * duration)
 
         command = JointState()
         command.header.stamp = self.get_clock().now().to_msg()
@@ -521,9 +519,9 @@ class JointJogConverter(Node):
             joint = self.resolve_joint_name(name)
             velocity = float(msg.velocities[i])
 
-            if joint in WRIST_JOINTS or joint == GRIPPER_JOINT:
-                # A displacement rather than a velocity; see forward_wrist.
-                self.forward_wrist(joint, velocity, duration, name)
+            if joint == GRIPPER_JOINT:
+                # A displacement rather than a velocity; see forward_gripper.
+                self.forward_gripper(velocity, duration, name)
                 continue
 
             if not self.request_joint_mode(joint, "velocity", original_name=name):
@@ -542,7 +540,7 @@ class JointJogConverter(Node):
         self.publish_velocities(joints, velocities, duration)
 
     def forward_velocity(self, joint, velocity, duration, original_name):
-        """Forward one ranged-joint velocity, re-checking joint_mode first.
+        """Forward one joint velocity, re-checking joint_mode first.
 
         Only reached when a command was held for a mode change; the common path
         batches every joint of a JointJog into a single publish.
@@ -568,7 +566,7 @@ class JointJogConverter(Node):
         command.velocity = list(velocities)
         self.vel_pub.publish(command)
 
-        deadline = self.get_clock().now() + Duration(seconds=duration)
+        deadline = self.get_clock().now() + Duration(seconds=duration + DURATION_GRACE)
         with self._deadline_lock:
             for joint in joints:
                 self._deadlines[joint] = deadline

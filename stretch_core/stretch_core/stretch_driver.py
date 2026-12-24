@@ -147,14 +147,16 @@ class StretchDriver(Stretch4ROSDriver):
         eoa_deadband = self.get_parameter("eoa_velocity_deadband").value
         for joint, backend in self.joint_backends.items():
             motion = self.robot.robot_params[backend]['motion']
-            if self._is_end_of_arm(backend):
-                # each velocity command moves the joint by 0.05 s worth of its max speed
-                vel_increment = motion["max"]["vel"]*0.05
-                if joint == self.TOOL_JOINT:
-                    vel_increment = self._tool_actuator_to_command_delta(vel_increment)
-                    to_actuator_vel = lambda v: self._tool_velocity_to_actuator(v, self._tool_urdf_position())
-                else:
-                    to_actuator_vel = lambda v: v
+            if self._is_end_of_arm(backend) and joint != self.TOOL_JOINT:
+                # The wrist joints run in the servo's velocity mode. stretch4_body caps the
+                # speed so the joint stops before its limits.
+                self.set_vel_functions[joint] = (
+                    lambda v, a, j=backend: self.robot.end_of_arm.set_velocity(j, v, a_r=a))
+            elif self._is_end_of_arm(backend):
+                # The tool stays in position mode: each velocity command moves it by 0.05 s
+                # worth of its max speed
+                vel_increment = self._tool_actuator_to_command_delta(motion["max"]["vel"]*0.05)
+                to_actuator_vel = lambda v: self._tool_velocity_to_actuator(v, self._tool_urdf_position())
                 self.set_vel_functions[joint] = (
                     lambda v, a, j=backend, eps=eoa_deadband, step=vel_increment, to_act=to_actuator_vel:
                         self.robot.end_of_arm.hold_position(j) if abs(v) < eps
@@ -496,11 +498,9 @@ class StretchDriver(Stretch4ROSDriver):
         return joint_state
 
     def declare_node_params(self):
-        # Below this magnitude, a wrist velocity-mode command is treated as an explicit stop
-        # rather than forwarded to move_by(). Necessary because a tiny nonzero float velocity
-        # silently truncates to an integer register value of 0 in the Feetech SDK's
-        # set_goal_vel and writing 0 to that register means "no speed limit" rather than "stop"
-        self.declare_parameter("eoa_velocity_deadband", 0.005)  # rad/s -- ~6.5x the truncation threshold
+        # Gripper speeds smaller than this stop it. Its move_by would round a tiny speed to 0,
+        # which the servo reads as "no speed limit"
+        self.declare_parameter("eoa_velocity_deadband", 0.005)  # rad/s
         
 
     
@@ -541,6 +541,9 @@ class StretchDriver(Stretch4ROSDriver):
         # A message that can't be read stops everything, as if nothing were pressed
         state = unpack_joy_to_gamepad_state(joy_msg) if usable else get_default_gamepad_state()
         self.gamepad_teleop.controller_state = state
+        # The left trigger slows every joint
+        self.gamepad_teleop.precision_mode = float(state.get('left_trigger_pulled', 0.0))
+        self.gamepad_teleop._update_modes()
         ControlMapping.JOINT_SPACE.do_motion(self.teleop_robot, self.gamepad_teleop)
 
     def set_base_velocity(self, x, y, theta, stiffness=1.0):
