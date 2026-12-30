@@ -592,7 +592,8 @@ class LuxonisCameraNode(Node):
         # is_run_pipeline=False keeps frames exactly as the camera produced them: no decode, no
         # rotation, no extra full-frame copy. Anything that needs raw pixels decodes on demand below.
         stream_gripper = stream_gripper_camera_compressed if self.use_compressed else stream_gripper_camera
-        generator = stream_gripper(is_rotate=False, is_run_pipeline=False, on_imu=self.publish_imu)
+        # is_direct, because this node can be what the Stretch Body Server gets its frames from (use_ros=True).
+        generator = stream_gripper(is_rotate=False, is_run_pipeline=False, on_imu=self.publish_imu, is_direct=True)
 
         for synced_frame in generator:
             if not self.running or not rclpy.ok():
@@ -643,14 +644,15 @@ class LuxonisCameraNode(Node):
             }
 
         if self.use_left and self.use_right and self.use_center:
-            generator = stream_left_right_center(is_rotate=False, is_run_pipeline=False, configs=configs)
+            generator = stream_left_right_center(is_rotate=False, is_run_pipeline=False, configs=configs, is_direct=True)
         elif self.use_left and self.use_right:
-            generator = stream_left_right(is_rotate=False, is_run_pipeline=False, configs=configs)
+            generator = stream_left_right(is_rotate=False, is_run_pipeline=False, configs=configs, is_direct=True)
         elif len(enabled) == 1:
             generator = single_streams[enabled[0]](
                 is_rotate=False,
                 is_run_pipeline=False,
                 config=configs.get(self.camera_types[enabled[0]].base),
+                is_direct=True,
             )
         else:
             raise RuntimeError(f"Unsupported head camera combination: {enabled or 'none selected'}!")
