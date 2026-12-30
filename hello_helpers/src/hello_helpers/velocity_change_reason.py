@@ -12,6 +12,7 @@ class VelocityChangeReason(IntEnum):
     RUNSTOP = 5         # Stopped or refused by the runstop
     WATCHDOG = 6        # Wrist only: no command reached the robot for 1 s
     NOT_HOMED = 7       # Refused because the joint isn't homed
+    GUARDED_CONTACT = 8 # Wrist only: stopped or refused after a guarded contact
 
 
 def get_reason(code: float) -> str:

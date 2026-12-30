@@ -889,10 +889,13 @@ class StretchDriver(Stretch4ROSDriver):
         The list is empty when every joint gets its velocity."""
         msg = DynamicJointState()
         msg.header.stamp = status_time
-        changes = robot_status.get('velocity_changes', {})
         now = self.get_clock().now()
         for joint, backend in self.joint_backends.items():
-            change = dict(changes.get(backend, {}))
+            # Each joint reports its own change; reason is '' while it gets the velocity asked for
+            status = self._joint_status(robot_status, backend) or {}
+            change = dict(status.get('velocity_change') or {})
+            if not change.get('reason'):
+                change = {}
             limited = self._limited_velocities.get(joint)
             if limited and now - limited[2] < Duration(seconds=HOLD_S):
                 # The driver lowered the velocity before stretch4_body got it, so only the

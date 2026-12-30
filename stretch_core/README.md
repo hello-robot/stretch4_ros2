@@ -142,6 +142,7 @@ Command topics are in `command_namespace` (by default the node's own namespace).
 | 5 | `RUNSTOP` | Stopped or refused by the runstop. |
 | 6 | `WATCHDOG` | Wrist only: no command reached the robot for 1 s. |
 | 7 | `NOT_HOMED` | Refused because the joint isn't homed. |
+| 8 | `GUARDED_CONTACT` | Wrist only: stopped or refused after a guarded contact. |
 
 In Python, `hello_helpers` has the codes and their names:
 
