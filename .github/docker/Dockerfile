@@ -1,4 +1,4 @@
-# Lean Dockerfile for testing stretch4_ros2 with stretch4_install's stretch_update_ros_workspace.sh
+# Lean Dockerfile for testing stretch4_ros2 with stretch4_install's stretch_update_ros_workspace
 # Based on stretch4_install's .github/docker/Dockerfile, but skips the full robot install
 # (desktop-full, drivers, udev, networking, etc.) and only sets up what the ROS workspace script needs.
 # Build from the root of the stretch4_ros2 repo; the committed HEAD is what gets built in the workspace:
@@ -82,7 +82,7 @@ RUN git clone --depth 1 --branch ${STRETCH4_INSTALL_REF} ${STRETCH4_INSTALL_REPO
 # Copy the stretch4_ros2 repo under test, and point the workspace's .repos file at it instead of GitHub
 COPY --chown=hello-robot:hello-robot . /home/hello-robot/stretch4_ros2_under_test
 RUN git -C /home/hello-robot/stretch4_ros2_under_test checkout -B ci-under-test && \
-    cd /home/hello-robot/stretch4_install/factory/24.04 && \
+    cd /home/hello-robot/stretch4_install/stretch4_install/factory/24.04 && \
     sed -i '/^  stretch4_ros2:/,/version:/{ \
         s|url: .*|url: /home/hello-robot/stretch4_ros2_under_test| ; \
         s|version: .*|version: ci-under-test| \
@@ -92,9 +92,11 @@ RUN git -C /home/hello-robot/stretch4_ros2_under_test checkout -B ci-under-test 
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Run the script under test. On failure, print the end of its redirected logs since they hold the details
-RUN cd /home/hello-robot/stretch4_install && \
-    ./stretch_update_ros_workspace.sh || \
+# Install stretch4_install's stretch_update_* tools, after the .repos edit above so it's included
+RUN pip3 install --user --break-system-packages /home/hello-robot/stretch4_install
+
+# Run the tool under test. On failure, print the end of its redirected logs since they hold the details
+RUN /home/hello-robot/.local/bin/stretch_update_ros_workspace --auto_install --yes || \
     { for f in /home/hello-robot/stretch_user/log/*_redirected.txt /home/hello-robot/.npm/_logs/*.log; do \
           [ -f "$f" ] && { echo "==== $f"; tail -n 200 "$f"; }; \
       done; exit 1; }
