@@ -315,9 +315,9 @@ def test_drive_without_nav2_through_the_collision_monitor(rig):
     assert rig.gripper_error(FAR) < 0.03
     assert rig.robot.topics_used == {'monitored'}
     assert rig.robot.nav_goals == []
-    # Retracted before driving, raised short of the final pose, extended last.
-    retract, raised, *_, extend = [e for e in rig.robot.events if e[0] == 'arm']
-    assert retract[1] == ('arm_joint',) and extend[1] == ('arm_joint',)
+    # Not retracted before driving: raised short of the final pose, extended last.
+    raised, *_, extend = [e for e in rig.robot.events if e[0] == 'arm']
+    assert raised == rig.robot.events[0] and extend[1] == ('arm_joint',)
     assert 'lift_joint' in raised[1]
     assert math.dist(raised[2][:2], extend[2][:2]) == pytest.approx(0.3, abs=0.05)
 
@@ -356,7 +356,7 @@ def test_blocked_short_of_the_object(rig):
     outcome = rig.run(FAR)
     assert outcome.status == GoalStatus.STATUS_ABORTED
     assert 'in the way' in outcome.result.message
-    assert [e[1] for e in rig.robot.events] == [('arm_joint',)]  # only the retraction
+    assert rig.robot.events == []  # the arm did not move
 
 
 def test_blocked_within_reach_makes_up_for_it_with_the_arm(rig):
@@ -386,8 +386,8 @@ def test_does_not_touch_a_table_it_cannot_reach_over(rig):
     outcome = rig.run(FAR)
     assert not outcome.result.success and 'in the way' in outcome.result.message
     # The gripper sticks out in front of the base, and stops first.
-    assert 0.3 < rig.robot.closest < 0.5
-    assert [e[1] for e in rig.robot.events] == [('arm_joint',)]
+    assert 0.3 < rig.robot.closest < 0.6
+    assert rig.robot.events == []
 
 
 def test_ignores_obstacles_without_avoidance(rig):
@@ -447,15 +447,12 @@ def test_cancel_while_driving(rig):
     assert 'driving to the object' in stages
 
 
-@pytest.mark.parametrize('options, event', [
-    ({}, ('arm canceled',)), ({'use_nav2': ENABLE}, ('nav canceled',))])
-def test_cancel_reaches_the_arm_and_nav2(rig, options, event):
-    if options:
-        rig.robot.joints['arm_joint'] = 0.0  # nothing to retract, so navigation comes first
-        time.sleep(0.1)
+@pytest.mark.parametrize('target, options, expected, event', [
+    (NEAR, {}, 'raising arm', ('arm canceled',)),
+    (FAR, {'use_nav2': ENABLE}, 'navigating to the object', ('nav canceled',))])
+def test_cancel_reaches_the_arm_and_nav2(rig, target, options, expected, event):
     stages = []
-    handle = rig.send(FAR, stages=stages, **options)
-    expected = 'navigating to the object' if options else 'retracting arm'
+    handle = rig.send(target, stages=stages, **options)
     deadline = time.monotonic() + 10
     while expected not in stages and time.monotonic() < deadline:
         time.sleep(0.005)

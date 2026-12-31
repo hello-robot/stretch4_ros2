@@ -2,7 +2,7 @@
 # launch file, and each goal can override them.
 /stretch_grasp:
   ros__parameters:
-    standoff: 0.15            # m between the grasp center and the object
+    standoff: 0.05            # m between the grasp center and the object
     pitches: [0.35, 0.0, 0.8, 1.2]  # rad the gripper may point down, in order of preference
     nominal_arm: 0.275        # m the arm extends by when the base drives up; half of its 0.55 m
     arm_tolerance: 0.05       # m beyond nominal_arm it may extend to save driving up

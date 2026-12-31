@@ -18,9 +18,9 @@ def planner():
 
 
 @pytest.mark.parametrize('target, drives', [
-    ((0.85, 0.0, 0.8), False),
+    ((0.75, 0.0, 0.8), False),
     ((1.1, 0.0, 0.8), True),     # in reach, but only with the arm almost fully extended
-    ((-0.8, 0.2, 0.9), False),   # behind the robot
+    ((-0.7, 0.2, 0.9), False),   # behind the robot
     ((2.5, 1.0, 0.75), True),
     ((1.5, -1.0, 0.05), True),   # on the floor
     ((-2.0, -1.0, 1.1), True),

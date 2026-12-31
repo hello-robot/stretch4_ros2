@@ -58,7 +58,7 @@ BASE_FRAME = 'base_footprint'
 CONTROL_PERIOD = 0.05   # s; the driver stops the base after 0.5 s without a command
 STALE_AFTER = 1.0       # s
 SCAN_STALE_AFTER = 1.5  # s; scans can take most of a second to arrive
-GRIPPER_OVERHANG = 0.35  # m, about how far the retracted arm sticks out past the base
+GRIPPER_OVERHANG = 0.35  # m, about how far the retracted arm sticks out past the base; extending adds to it
 # The goal field and parameter that limits each joint's speed.
 JOINT_SPEEDS = {'lift': 'linear_speed', 'arm': 'linear_speed',
                 'wrist_yaw': 'wrist_speed', 'wrist_pitch': 'wrist_speed', 'wrist_roll': 'wrist_speed'}
@@ -354,10 +354,6 @@ class PregraspServer(Node):
         self.fill_pregrasp_pose(result, target, plan)
         self.set_position_mode()
 
-        if self.joints['arm'] > 0.02:
-            self.stage('retracting arm')
-            self.move_joints({'arm': 0.0})
-
         if plan.drives and use_nav2:
             self.stage('navigating to the object')
             self.navigate(compose_2d(self.base_pose(), self.staging_pose(plan, staging_distance)))
@@ -379,7 +375,7 @@ class PregraspServer(Node):
                 # It may just be the gripper that is at the edge of the table. If so, the base
                 # can go on once the arm is raised. Further away, something else is in the way.
                 x, y, _ = relative_2d(self.base_pose(), final)
-                if math.hypot(x, y) > staging_distance + GRIPPER_OVERHANG:
+                if math.hypot(x, y) > staging_distance + GRIPPER_OVERHANG + self.joints['arm']:
                     plan = self.plan_from_here(target, heading, plan.pitch)
                     final = None
         else:
