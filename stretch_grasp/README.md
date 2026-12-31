@@ -14,7 +14,7 @@ Home the robot first, then:
 ros2 launch stretch_grasp pregrasp.launch.py
 ```
 
-This starts the driver, cameras and lidars, and opens a window. Click an object. The image is tinted by distance, from red (near) to blue (far), where a click is accurate to about 5 cm, and dark elsewhere. Clicking a dark spot tells you why; if it is only inaccurate, click it again to go there anyway.
+This starts the driver, cameras and lidars, and opens a window. Click an object. The image is tinted by distance, from red (near) to blue (far), where a click is accurate to about 5 cm, and dark elsewhere. Clicking a dark spot tells you why; if it is only inaccurate, click it again to go there anyway. The green cross-hair stays on what you clicked as the robot moves, and in the other cameras.
 
 Keys `1` to `4` switch between the right, left and center head cameras and the gripper camera, `d` turns the tint on and off, `space` stops the robot, and `q` quits.
 
@@ -58,6 +58,7 @@ It moves slowly unless a goal sets its own speeds, as web teleop does to follow 
 | :--- | :--- | :--- |
 | `/rgbd_lookup/pixel_to_point` | [PixelToPoint](srv/PixelToPoint.srv) service | `rgbd_lookup.py`: the 3D point behind a pixel, and how accurate it is |
 | `/rgbd_lookup/depth_map` | [DepthMap](srv/DepthMap.srv) service | `rgbd_lookup.py`: distance and accuracy all over an image |
+| `/rgbd_lookup/point_to_pixel` | [PointToPixel](srv/PointToPixel.srv) service | `rgbd_lookup.py`: where a 3D point is in a camera image, as of that image's stamp |
 | `/stretch_grasp/move_to_pregrasp` | [MoveToPregrasp](action/MoveToPregrasp.action) action | `pregrasp_server.py`: moves the robot to a 3D point |
 
 Each action goal can set its own speeds, and turn Nav2 and obstacle avoidance on or off for itself:

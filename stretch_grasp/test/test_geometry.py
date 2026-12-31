@@ -10,7 +10,9 @@ from stretch_grasp_nodes.geometry import (
     front_surface,
     pixels_to_rays,
     point_from_depth_image,
+    points_to_pixels,
     relative_2d,
+    rotate_pixel,
     surfaces_along_rays,
     unrotate_pixel,
 )
@@ -29,6 +31,27 @@ def test_pixels_to_rays_inverts_projection(model, d):
     project = cv2.fisheye.projectPoints if model == 'equidistant' else cv2.projectPoints
     u, v = project(point, np.zeros(3), np.zeros(3), K, np.array(d))[0].reshape(2)
     assert pixels_to_rays([[u, v]], info)[0] == pytest.approx(point[0, 0], abs=1e-3)
+
+
+@pytest.mark.parametrize('model, d', [
+    ('equidistant', [0.02, -0.01, 0.003, -0.001]),
+    ('plumb_bob', [0.05, -0.02, 0.001, 0.001, 0.0]),
+    ('wide_angle', [0.1, 0.02, 1e-4, 1e-4, 0.001, 0.09, 0.01, 0.0, 1e-4, 0, 1e-4, 0, 0.001, 0.001]),
+    ('', []),
+])
+def test_points_to_pixels_inverts_pixels_to_rays(model, d):
+    info = CameraInfo(distortion_model=model, d=[float(x) for x in d], k=K.flatten().tolist())
+    pixels = np.array([[960.0, 600.0], [1300.0, 350.0], [600.0, 900.0]])
+    rays = pixels_to_rays(pixels, info)
+    assert points_to_pixels(rays * 2.5, info) == pytest.approx(pixels, abs=1e-2)
+
+
+def test_points_to_pixels_outside_the_camera_model():
+    info = CameraInfo(distortion_model='equidistant', d=[0.0] * 4, k=K.flatten().tolist())
+    pixels = points_to_pixels([[0.0, 0.0, -1.0], [20.0, 0.0, 1.0], [0.0, 0.0, 1.0]], info)
+    assert np.isnan(pixels[:2]).all() and pixels[2] == pytest.approx([960, 600])
+    with pytest.raises(ValueError):
+        points_to_pixels([[0, 0, 1]], CameraInfo(distortion_model='omnidir', k=K.flatten().tolist()))
 
 
 def test_pixels_to_rays_rejects_unknown_model():
@@ -82,6 +105,13 @@ def test_unrotate_pixel_inverts_rot90(turns):
         for u in range(rotated.shape[1]):
             x, y = unrotate_pixel(u, v, 6, 4, turns)
             assert image[y, x] == rotated[v, u]
+
+
+@pytest.mark.parametrize('turns', [-1, 0, 1, 2, 3])
+def test_rotate_pixel_inverts_unrotate_pixel(turns):
+    for u, v in [(0, 0), (5, 3), (2.5, 1.25)]:
+        assert rotate_pixel(*unrotate_pixel(u, v, 6, 4, turns), 6, 4, turns) == pytest.approx((u, v))
+        assert unrotate_pixel(*rotate_pixel(u, v, 6, 4, turns), 6, 4, turns) == pytest.approx((u, v))
 
 
 def test_relative_2d_inverts_compose_2d():

@@ -32,7 +32,27 @@ class PregraspPlan:
 
 
 class PregraspPlanner:
-    """Plan pre-grasp poses with stretch4_kinematics."""
+    """
+    Plan pre-grasp poses with stretch4_kinematics.
+
+    Distances are in meters and angles in radians. pregrasp_server sets all of these from its
+    parameters (see config/pregrasp.yaml) except min_height and min_target_distance, which keep
+    their defaults.
+
+    standoff: how far short of the target the grasp center stops, along the direction the
+        gripper points in.
+    nominal_arm: the arm extension to aim for when the base drives up. About half of the
+        arm's travel, to leave it room to extend and close in on the object afterwards.
+    arm_tolerance: how far beyond nominal_arm the arm may reach to save driving. If the target
+        is within nominal_arm + arm_tolerance by only turning, the base only turns.
+    pitches: wrist pitches to try, in order of preference; positive is down. The first that
+        reaches the target is used.
+    min_height: the lowest the grasp center may be above the floor. Pitches that would put it
+        lower are skipped, as a steep downward pitch would for an object on the floor.
+    min_target_distance: targets closer than this to the center of the base, horizontally, are
+        refused. They are usually a click on the robot itself.
+    use_calibrated_urdf: plan with the robot's calibrated URDF rather than the nominal one.
+    """
 
     def __init__(self, standoff=0.05, nominal_arm=0.275, arm_tolerance=0.05,
                  pitches=(0.35, 0.0, 0.8, 1.2), min_height=0.05, min_target_distance=0.3,

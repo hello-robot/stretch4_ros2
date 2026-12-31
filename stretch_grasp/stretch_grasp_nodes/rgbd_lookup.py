@@ -8,6 +8,7 @@ onto the ray through the pixel. Doing that only when asked costs nothing in betw
 not need stretch_core's rgbd_node, which publishes a second copy of the color images.
 
 ~/depth_map does the same over a grid of the image, to show where clicking works and how well.
+~/point_to_pixel goes the other way, to show where a point is in an image.
 """
 
 from functools import partial
@@ -32,10 +33,11 @@ import yaml
 
 from stretch4_body.subsystem.cameras.models.camera_calibration import DEFAULT_CALIBRATION_FOLDER_PATH
 from stretch_core.vision.vision_topics import VisionFrames, VisionTopics
-from stretch_grasp.srv import DepthMap, PixelToPoint
+from stretch_grasp.srv import DepthMap, PixelToPoint, PointToPixel
 from stretch_grasp_nodes.geometry import (
     pixels_to_rays,
     point_from_depth_image,
+    points_to_pixels,
     surfaces_along_rays,
     transform_points,
     transform_to_matrix,
@@ -53,7 +55,7 @@ class LookupFailed(Exception):
 
 
 class RGBDLookup(Node):
-    """Serve ~/pixel_to_point and ~/depth_map."""
+    """Serve ~/pixel_to_point, ~/depth_map and ~/point_to_pixel."""
 
     def __init__(self, **kwargs):
         super().__init__('rgbd_lookup', **kwargs)
@@ -92,6 +94,8 @@ class RGBDLookup(Node):
         subscribe('gripper_depth_raw', Image, VisionTopics.gripper_image_raw('stereo'), True)
 
         self.create_service(PixelToPoint, '~/pixel_to_point', self.pixel_to_point,
+                            callback_group=ReentrantCallbackGroup())
+        self.create_service(PointToPixel, '~/point_to_pixel', self.point_to_pixel,
                             callback_group=ReentrantCallbackGroup())
         # One at a time, so that slow maps cannot take every thread from the clicks.
         self.create_service(DepthMap, '~/depth_map', self.depth_map,
@@ -140,6 +144,23 @@ class RGBDLookup(Node):
         except tf2_ros.TransformException as e:
             raise LookupFailed(f'No transform from {source_frame} to {target_frame}: {e}')
         return transform_to_matrix(transform.transform)
+
+    def lookup_matrix_at(self, target_frame, source_frame, stamp):
+        """
+        Like lookup_matrix, with target_frame where it was at `stamp`, if tf has that.
+
+        source_frame is taken where it is now; both are related through the odometry frame.
+        """
+        when = Time.from_msg(stamp)
+        max_age = self.get_parameter('max_data_age').value
+        if when.nanoseconds and abs((self.get_clock().now() - when).nanoseconds) * 1e-9 <= max_age:
+            try:
+                transform = self.tf_buffer.lookup_transform_full(
+                    target_frame, when, source_frame, Time(), self.get_parameter('odom_frame').value)
+                return transform_to_matrix(transform.transform)
+            except tf2_ros.TransformException:
+                pass  # not there yet, or too old: where it is now is close
+        return self.lookup_matrix(target_frame, source_frame)
 
     def pixel_to_point(self, request, response):
         try:
@@ -190,6 +211,27 @@ class RGBDLookup(Node):
         response.error = np.nan_to_num(np.clip(np.ceil(errors * 100), 0, 255)).astype(np.uint8).tobytes()
         return response
 
+    def point_to_pixel(self, request, response):
+        try:
+            info = self.camera_info(request.camera)
+            frame, pose = self.camera_pose(request.camera, info)
+            matrix = np.linalg.inv(pose) @ self.lookup_matrix_at(
+                frame, request.point.header.frame_id, request.stamp)
+            p = request.point.point
+            try:
+                u, v = points_to_pixels(transform_points(matrix, np.array([[p.x, p.y, p.z]])), info)[0]
+            except ValueError as e:
+                raise LookupFailed(str(e))
+        except LookupFailed as e:
+            response.success, response.message = False, str(e)
+            return response
+        response.success = True
+        response.in_view = bool(0 <= u <= info.width and 0 <= v <= info.height)  # False for NaN
+        if response.in_view:
+            scale = (info.width, info.height) if request.normalized else (1, 1)
+            response.u, response.v = float(u / scale[0]), float(v / scale[1])
+        return response
+
     def camera_info(self, camera):
         if camera not in HEAD_CAMERAS and camera != GRIPPER_CAMERA:
             raise LookupFailed(f"Unknown camera '{camera}'")
@@ -214,15 +256,19 @@ class RGBDLookup(Node):
             points, errors = self.locate_in_depth_image(uv, rays)
             return info.header.frame_id, points, np.linalg.norm(points, axis=1), errors
 
-        frame, pose = info.header.frame_id, np.eye(4)
-        if camera in self.to_center_camera:
-            frame, pose = VisionFrames.camera_frame('center'), self.to_center_camera[camera]
+        frame, pose = self.camera_pose(camera, info)
         cloud = transform_points(np.linalg.inv(pose), self.lidar_points(frame))
         distances, errors = surfaces_along_rays(
             cloud, rays, self.get_parameter('search_radii_deg').value,
             self.get_parameter('angular_error_deg').value)
         points = rays / np.linalg.norm(rays, axis=1, keepdims=True) * distances[:, None]
         return frame, transform_points(pose, points), distances, errors
+
+    def camera_pose(self, camera, info):
+        """The frame to place a camera in, and its pose in that frame."""
+        if camera in self.to_center_camera:
+            return VisionFrames.camera_frame('center'), self.to_center_camera[camera]
+        return info.header.frame_id, np.eye(4)
 
     def lidar_points(self, frame):
         """Return the latest returns of both lidars in `frame`."""

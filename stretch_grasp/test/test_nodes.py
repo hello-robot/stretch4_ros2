@@ -41,7 +41,7 @@ import tf2_ros  # noqa: E402
 
 from stretch_core.vision.vision_topics import VisionTopics  # noqa: E402
 from stretch_grasp.action import MoveToPregrasp  # noqa: E402
-from stretch_grasp.srv import DepthMap, PixelToPoint  # noqa: E402
+from stretch_grasp.srv import DepthMap, PixelToPoint, PointToPixel  # noqa: E402
 from stretch_grasp_nodes.geometry import compose_2d  # noqa: E402
 from stretch_grasp_nodes.planner import GRASP_FRAME  # noqa: E402
 from stretch_grasp_nodes.pregrasp_server import PregraspServer  # noqa: E402
@@ -567,6 +567,56 @@ def test_depth_map(rig, camera, center, beside):
     if camera == 'head_right':
         assert distance[10, 0] == 0  # past the end of the wall
     assert not rig.wait(client.call_async(DepthMap.Request(camera=camera)), 5.0).success
+
+
+def point_to_pixel(rig, point, frame='wheel_odom', **request):
+    client = rig.client.create_client(PointToPixel, '/rgbd_lookup/point_to_pixel')
+    assert client.wait_for_service(timeout_sec=5.0)
+    message = PointToPixel.Request(**request)
+    message.point.header.frame_id = frame
+    message.point.point.x, message.point.point.y, message.point.point.z = (float(c) for c in point)
+    return rig.wait(client.call_async(message), 5.0)
+
+
+def test_point_to_pixel(rig):
+    publish_sensors(rig)
+    ahead = compose_2d(rig.robot.base, (1.5, 0.0, 0.0))[:2] + (1.0,)  # in the middle of the image
+    left = compose_2d(rig.robot.base, (1.5, 0.3, 0.0))[:2] + (1.0,)
+    behind = compose_2d(rig.robot.base, (-1.5, 0.0, 0.0))[:2] + (1.0,)
+    now = rig.client.get_clock().now()
+    for stamp in (now - Duration(seconds=0.1), now - Duration(seconds=30), now + Duration(seconds=30)):
+        response = point_to_pixel(rig, ahead, camera='head_right', stamp=stamp.to_msg())
+        assert response.success and response.in_view, response.message
+        assert (response.u, response.v) == pytest.approx((960, 600), abs=2)
+    response = point_to_pixel(rig, ahead, camera='head_right', normalized=True)
+    assert (response.u, response.v) == pytest.approx((0.5, 0.5), abs=1e-3)
+    response = point_to_pixel(rig, left, camera='head_right')
+    assert response.in_view and response.u == pytest.approx(960 - 500 * 0.3 / 1.5, abs=2)
+    assert response.v == pytest.approx(600, abs=2)
+    response = point_to_pixel(rig, (0.0, 0.0, 1.0), frame='camera', camera='gripper')
+    assert response.in_view and (response.u, response.v) == pytest.approx((320, 200))
+    assert not point_to_pixel(rig, behind, camera='head_right').in_view
+    response = point_to_pixel(rig, ahead, camera='head_right', stamp=(now + Duration(seconds=0.5)).to_msg())
+    assert response.success  # no transforms from then yet: where the camera is now will do
+    for request, reason in [(dict(camera='nose'), 'Unknown camera'), (dict(camera='head_left'), 'No camera info')]:
+        response = point_to_pixel(rig, ahead, **request)
+        assert not response.success and reason in response.message
+    response = point_to_pixel(rig, ahead, frame='nowhere', camera='head_right')
+    assert not response.success and 'No transform' in response.message
+
+
+def test_point_to_pixel_follows_the_robot(rig):
+    """A point found with pixel_to_point stays where it was in the image until the robot moves."""
+    publish_sensors(rig)
+    point = pixel_to_point(rig, camera='head_right', u=1100.0, v=500.0).point.point
+    target = (point.x, point.y, point.z)
+    response = point_to_pixel(rig, target, camera='head_right')
+    assert (response.u, response.v) == pytest.approx((1100, 500), abs=3)
+    rig.robot.base = compose_2d(rig.robot.base, (0.0, 0.0, 0.1))  # turned left: it moves right
+    time.sleep(0.2)
+    publish_sensors(rig)
+    response = point_to_pixel(rig, target, camera='head_right')
+    assert response.in_view and response.u > 1100 + 30
 
 
 def test_measured_camera_poses_replace_the_urdf(rig, tmp_path):

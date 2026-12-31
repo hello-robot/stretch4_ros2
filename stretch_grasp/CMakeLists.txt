@@ -6,12 +6,14 @@ find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(action_msgs REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/MoveToPregrasp.action"
   "srv/DepthMap.srv"
   "srv/PixelToPoint.srv"
-  DEPENDENCIES geometry_msgs action_msgs
+  "srv/PointToPixel.srv"
+  DEPENDENCIES geometry_msgs action_msgs builtin_interfaces
 )
 
 # Not named stretch_grasp: that Python package is the one generated from the interfaces.

@@ -73,6 +73,34 @@ def pixels_to_rays(pixels, camera_info):
     return rays
 
 
+def points_to_pixels(points, camera_info):
+    """
+    Pixels of the camera's distorted image where (N, 3) points in its optical frame appear.
+
+    The opposite of pixels_to_rays. NaN for points behind the camera or outside what its model
+    covers; pixels may still be outside the image.
+    """
+    k = np.array(camera_info.k, dtype=np.float64).reshape(3, 3)
+    d = np.array(camera_info.d, dtype=np.float64)
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if camera_info.distortion_model in FISHEYE_MODELS:
+        def project(p):
+            return cv2.fisheye.projectPoints(p, np.zeros(3), np.zeros(3), k, d.reshape(-1)[:4])[0]
+    elif camera_info.distortion_model in PINHOLE_MODELS:
+        def project(p):
+            return cv2.projectPoints(p, np.zeros(3), np.zeros(3), k, d if d.size else None)[0]
+    else:
+        raise ValueError(f"unsupported distortion model '{camera_info.distortion_model}'")
+    pixels = np.full((len(points), 2), np.nan)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        xy = points[:, :2] / points[:, 2:]
+    # As in pixels_to_rays: 10 is 84 degrees off the axis.
+    covered = (points[:, 2] > 0) & (np.abs(xy) < 10).all(axis=1)
+    if covered.any():
+        pixels[covered] = project(points[covered].reshape(-1, 1, 3)).reshape(-1, 2)
+    return pixels
+
+
 def front_surface(distances, min_points, thickness):
     """
     Distance of the nearest surface in `distances`, or None.
@@ -182,4 +210,15 @@ def unrotate_pixel(u, v, width, height, quarter_turns):
         # The image this turn was applied to: its size swaps with every turn before it.
         w = width if k % 2 == 1 else height
         u, v = w - 1 - v, u
+    return u, v
+
+
+def rotate_pixel(u, v, width, height, quarter_turns):
+    """
+    Map a pixel of `image` to np.rot90(image, quarter_turns): the opposite of unrotate_pixel.
+
+    `width` and `height` are those of the unrotated image.
+    """
+    for _ in range(quarter_turns % 4):
+        u, v, width, height = v, width - 1 - u, height, width
     return u, v

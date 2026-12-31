@@ -1,0 +1,17 @@
+# Where a 3D point appears in a camera image: the opposite of PixelToPoint.
+
+string camera     # as in PixelToPoint
+geometry_msgs/PointStamped point
+# The stamp of the image to place the point in, so that it lines up with that image while the
+# robot moves. Zero, or a stamp more than a second from now, for where the camera is now.
+builtin_interfaces/Time stamp
+# Answer with fractions (0 to 1) of the image's width and height, instead of pixels.
+bool normalized
+---
+bool success
+string message
+# Whether the point is in front of the camera and inside its image. u and v are set only if so.
+bool in_view
+# In the image as the camera publishes it: not rotated or cropped for display.
+float32 u
+float32 v

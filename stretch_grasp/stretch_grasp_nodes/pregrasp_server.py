@@ -86,7 +86,7 @@ class PregraspServer(Node):
         self.declare_parameter('use_nav2', False)
         self.declare_parameter('use_obstacle_avoidance', True)
         self.declare_parameter('use_calibrated_urdf', True)
-        self.declare_parameter('standoff', 0.15)             # m, gripper to object
+        self.declare_parameter('standoff', 0.05)             # m, gripper to object
         self.declare_parameter('pitches', [0.35, 0.0, 0.8, 1.2])  # rad, down, in order of preference
         self.declare_parameter('nominal_arm', 0.275)         # m, arm extension when driving up
         self.declare_parameter('arm_tolerance', 0.05)        # m beyond that, to save driving up
