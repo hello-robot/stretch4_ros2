@@ -35,9 +35,9 @@ def generate_launch_description():
         "use_compressed",
         default_value="true",
         description=(
-            "If true, capture MJPEG on the camera and publish it on the compressed topics. The raw and "
-            "rotated topics are then only published while something is subscribed, since serving them "
-            "costs a decode per frame."
+            "If true, publish the MJPEG that the Stretch Body Server captures on the compressed topics, "
+            "as-is. The raw and rotated topics are only published while something is subscribed, since "
+            "serving them costs a decode per frame."
         ),
     )
 
@@ -47,7 +47,8 @@ def generate_launch_description():
         description=(
             "Frame rate to open the left and right head cameras at. 0 keeps the rate each camera is "
             "configured with in stretch4_body's CAMERA_CONFIGS. The two are a synced stereo pair, so "
-            "they share one rate; the center camera always keeps its own."
+            "they share one rate; the center camera always keeps its own. A camera is open with one "
+            "configuration at a time, so this fails while another program streams it at another rate."
         ),
     )
 
@@ -65,8 +66,8 @@ def generate_launch_description():
         "use_system_timestamp",
         default_value="true",
         description=(
-            "If true, shift the camera's device timestamps onto the system clock before stamping "
-            "messages, so they can be compared against the rest of the system."
+            "If true, stamp messages with when each frame was captured on the system clock, so they "
+            "can be compared against the rest of the system. If false, on the monotonic clock."
         ),
     )
 

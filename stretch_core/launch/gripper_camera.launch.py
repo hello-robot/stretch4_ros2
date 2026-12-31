@@ -26,9 +26,10 @@ def generate_launch_description():
         "use_compressed",
         default_value="true",
         description=(
-            "If true, publish the camera's MJPEG stream on the compressed topics. The raw topics are "
-            "then only published while something is subscribed, since serving them costs a decode per "
-            "frame. The 16-bit depth image is always published raw."
+            "If true, publish the MJPEG that the Stretch Body Server captures on the compressed topics, "
+            "as-is. The raw topics are only published while something is subscribed, since serving them "
+            "costs a decode per frame. The 16-bit depth image goes on compressedDepth (PNG) instead of "
+            "image_raw. Depth and the IMU are only read from the server while something subscribes."
         ),
     )
 
@@ -36,8 +37,8 @@ def generate_launch_description():
         "use_system_timestamp",
         default_value="true",
         description=(
-            "If true, shift the camera's device timestamps onto the system clock before stamping "
-            "messages, so they can be compared against the rest of the system."
+            "If true, stamp messages with when each frame was captured on the system clock, so they "
+            "can be compared against the rest of the system. If false, on the monotonic clock."
         ),
     )
 

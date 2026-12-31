@@ -14,15 +14,9 @@ from sensor_msgs.msg import Image, CameraInfo, PointCloud2
 
 import ros2_numpy
 
-# Import stretch4_body camera stream functions
-from stretch4_body.subsystem.cameras import (
-    stream_left_rgbd,
-    stream_right_rgbd,
-    stream_center_rgbd,
-    stream_left_right_rgbd,
-    stream_left_right_center_rgbd,
-    stream_gripper_rgbd,
-)
+# The cameras and lidars are read through the Stretch Body Server, which owns the devices and matches
+# each image with the lidar sweeps captured with it.
+from stretch4_body.subsystem.sensors import SensorClient
 
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
@@ -31,7 +25,7 @@ from stretch_core.vision.vision_topics import (
     VisionFrames,
 )
 
-from stretch_core.vision.ros_messages import create_pointcloud_rgb_msg
+from stretch_core.vision.ros_messages import create_pointcloud_rgb_msg, create_timestamp
 
 
 class RGBDCameraNode(Node):
@@ -111,11 +105,9 @@ class RGBDCameraNode(Node):
             # Load calibration via RGBCameras enum
             self.camera_info['gripper'] = self.load_camera_info_from_enum(RGBCameras.gripper_right)
 
-        self.use_ros_for_cameras = True
-        self.use_ros_for_lidars = True
-
         # Initialize thread states
         self.running = True
+        self.sensors = SensorClient()
         
         # Launch single unified thread for head cameras to guarantee hardware synchronization and avoid device conflicts
         self.head_camera_thread = None
@@ -248,64 +240,37 @@ class RGBDCameraNode(Node):
                 self.get_logger().error(f"Failed to serialize pointcloud for {camera_name}: {ex}")
 
     def head_publish_loop(self):
-        """Concurrently streams and publishes active head cameras using hardware synchronization"""
+        """Streams and publishes the enabled head cameras, in sets captured together."""
         self.get_logger().info("Starting Head RGBD Cameras Stream...")
-        
-        # Select the unified synced generators to ensure camera hardware alignment and avoid board/driver conflict
-        if self.use_left and self.use_right and self.use_center:
-            generator = stream_left_right_center_rgbd(is_rotate=False, use_ros_for_lidars=self.use_ros_for_lidars, use_ros_for_cameras=self.use_ros_for_cameras)
-        elif self.use_left and self.use_right:
-            generator = stream_left_right_rgbd(is_rotate=False, use_ros_for_lidars=self.use_ros_for_lidars, use_ros_for_cameras=self.use_ros_for_cameras)
-        elif self.use_left:
-            generator = stream_left_rgbd(is_rotate=False, use_ros_for_lidars=self.use_ros_for_lidars, use_ros_for_cameras=self.use_ros_for_cameras)
-        elif self.use_right:
-            generator = stream_right_rgbd(is_rotate=False, use_ros_for_lidars=self.use_ros_for_lidars, use_ros_for_cameras=self.use_ros_for_cameras)
-        elif self.use_center:
-            generator = stream_center_rgbd(is_rotate=False, use_ros_for_lidars=self.use_ros_for_lidars, use_ros_for_cameras=self.use_ros_for_cameras)
-        else:
-            return
 
-        for frame in generator:
+        # Synced, so that zip() returns images captured together. With the center camera, every set
+        # comes at its lower rate.
+        streams = {
+            camera_name: getattr(self.sensors, f"rgbd_{camera_name}")(is_rotate=False)
+            for camera_name in ('left', 'right', 'center')
+            if getattr(self, f"use_{camera_name}")
+        }
+        for frames in zip(*streams.values()):
             if not self.running or not rclpy.ok():
                 break
-            if frame is None:
-                continue
-                
-            stamp = self.get_clock().now().to_msg()
-
-            # Check if synced frame or single RGBDFrame
-            if hasattr(frame, 'left') or hasattr(frame, 'right') or hasattr(frame, 'center'):
-                # SyncedRGBDFrame
-                if self.use_left and hasattr(frame, 'left') and frame.left is not None:
-                    self.publish_rgbd_frame(frame.left, 'left', stamp)
-                if self.use_right and hasattr(frame, 'right') and frame.right is not None:
-                    self.publish_rgbd_frame(frame.right, 'right', stamp)
-                if self.use_center and hasattr(frame, 'center') and frame.center is not None:
-                    self.publish_rgbd_frame(frame.center, 'center', stamp)
-            else:
-                # Single RGBDFrame
-                if self.use_left:
-                    self.publish_rgbd_frame(frame, 'left', stamp)
-                elif self.use_right:
-                    self.publish_rgbd_frame(frame, 'right', stamp)
-                elif self.use_center:
-                    self.publish_rgbd_frame(frame, 'center', stamp)
+            for camera_name, frame in zip(streams, frames):
+                self.publish_rgbd_frame(frame.data, camera_name, create_timestamp(frame.data.timestamp))
 
     def gripper_publish_loop(self):
         """Gripper publishing loop running in separate thread"""
         self.get_logger().info("Starting Gripper RGBD Camera Stream...")
-        generator = stream_gripper_rgbd(is_rotate=False, use_ros_for_cameras=self.use_ros_for_cameras)
-        for frame in generator:
+        # Not synced to the head cameras, so that each runs at its own rate.
+        for frame in self.sensors.rgbd_gripper_right(is_rotate=False, sync=False):
             if not self.running or not rclpy.ok():
                 break
-            if frame is None:
-                continue
-                
-            stamp = self.get_clock().now().to_msg()
-            self.publish_rgbd_frame(frame, 'gripper', stamp)
+            rgbd_frame = frame.data
+            # Published in millimeters, like the gripper camera node's depth map on the same topic.
+            rgbd_frame.depth_image = np.round(rgbd_frame.depth_image * 1000.0).astype(np.uint16)
+            self.publish_rgbd_frame(rgbd_frame, 'gripper', create_timestamp(rgbd_frame.timestamp))
 
     def destroy_node(self):
         self.running = False
+        self.sensors.stop()  # Ends the streams that the publishing threads wait on.
         if hasattr(self, 'head_camera_thread') and self.head_camera_thread is not None and self.head_camera_thread.is_alive():
             self.head_camera_thread.join(timeout=1.0)
         if self.use_gripper and hasattr(self, 'gripper_publish_thread') and self.gripper_publish_thread is not None and self.gripper_publish_thread.is_alive():

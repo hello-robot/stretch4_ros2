@@ -16,8 +16,11 @@ from .pointcloud_bridge import PointCloudFrame, LidarPointCloudFrame, StereoPoin
 from .transforms_bridge import TransformsFrame, transform_to_list, to_matrix
 from .camera_info_bridge import CameraInfoFrame
 from .imu_bridge import ImuFrame
+from .topic_launcher import LAUNCH_TIMEOUT_S, TopicLauncher
 
 SENSOR_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+# An IMU sends many small messages, and unlike with images the ones in between matter.
+IMU_QOS = QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT)
 
 class StreamManager:
     def __init__(self):
@@ -43,6 +46,8 @@ class StreamManager:
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self.node)
         
+        self._launcher = TopicLauncher(self.node)
+
         self._running = True
         
         # Threads
@@ -51,6 +56,28 @@ class StreamManager:
         
         self.tf_poll_thread = threading.Thread(target=self._tf_polling_loop, daemon=True)
         self.tf_poll_thread.start()
+
+    def is_topic_running(self, topic_name: str) -> bool:
+        """Whether any node is publishing `topic_name`."""
+        return self._launcher.is_topic_running(topic_name)
+
+    def ensure_topics_running(self, topic: str | None = None, timeout: float = LAUNCH_TIMEOUT_S):
+        """Launches the stretch_core nodes for the camera and lidar topics that nothing publishes yet.
+
+        Checks every topic this manager streams, or only `topic` if given. Waits until they have a publisher,
+        and raises RuntimeError if that fails. Nodes launched here are stopped again by `close()`. Nodes that
+        were already running are left alone.
+        """
+        if topic is not None:
+            topics = [topic]
+        else:
+            # Transforms are tracked by frame name in latest_frames too, but they are not topics.
+            topics = [name for name in self.latest_frames if name not in self.tf_streams]
+        self._launcher.ensure_topics_running(topics, timeout)
+
+    def check_launched_nodes(self):
+        """Raises RuntimeError if a node that `ensure_topics_running()` launched has died."""
+        self._launcher.check()
 
     def add_image_topic(self, topic_name: str):
         self.latest_frames[topic_name] = None
@@ -95,7 +122,7 @@ class StreamManager:
             Imu,
             topic_name,
             lambda msg, topic=topic_name: self._handle_imu(msg, topic),
-            SENSOR_QOS
+            IMU_QOS
         )
 
     def add_tf_stream(self, target_frame: str, base_frame: str = "base_link"):
@@ -251,6 +278,19 @@ class StreamManager:
                     pass
             time.sleep(0.01)
 
+    def messages(self, timeout: float | None = None):
+        """Generator that yields (topic, frame) for every message on every stream, in the order they arrived.
+
+        `stream()` skips to the latest frame of each topic, while this never skips any. Yields None when
+        nothing arrives for `timeout` seconds. Use either this or `stream()`, since they take messages from
+        the same queue.
+        """
+        while rclpy.ok() and self._running:
+            try:
+                yield self.master_queue.get(timeout=timeout)
+            except queue.Empty:
+                yield None
+
     def stream(self, block: bool = True, timeout: float | None = None):
         """
         Unified generator that yields a dictionary containing the latest frames for all registered streams.
@@ -295,6 +335,7 @@ class StreamManager:
 
     def close(self):
         self._running = False
+        self._launcher.stop()
         self.node.destroy_node()
         self.executor.shutdown()
         self.executor_thread.join()

@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from enum import Enum
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage, Image, CameraInfo
+from scipy.constants import g as STANDARD_GRAVITY
+from scipy.spatial.transform import Rotation
+from sensor_msgs.msg import CompressedImage, Image, CameraInfo, Imu
 import ros2_numpy
 import numpy as np
 import cv2
@@ -12,7 +14,9 @@ import yaml
 import os
 import sys
 from pathlib import Path
+import functools
 import threading
+import time
 import traceback
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import ExternalShutdownException
@@ -20,22 +24,11 @@ from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import StaticTransformBroadcaster
 
-
-# Import stretch4_body camera stream functions
-from stretch4_body.subsystem.cameras import (
-    stream_left_camera,
-    stream_right_camera,
-    stream_center_camera,
-    stream_left_right_camera,
-    stream_left_right_center_camera,
-    stream_gripper_camera,
-    stream_left_camera_compressed,
-    stream_right_camera_compressed,
-    stream_center_camera_compressed,
-    stream_left_right_camera_compressed,
-    stream_left_right_center_camera_compressed,
-    stream_gripper_camera_compressed,
-)
+# Every camera is read through the Stretch Body Server, which owns the devices. So this node can run
+# while other programs stream the same cameras with their own SensorClient.
+from stretch4_body.subsystem.sensors import ImuHistory, SensorClient, SensorError, SyncedImageFrame
+from stretch4_body.subsystem.sensors.payloads import OPTICAL_TO_GRIPPER
+from stretch4_body.subsystem.sensors.sync import system_clock_offset
 
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
@@ -44,7 +37,6 @@ from stretch_python_bridge import compressed_format_with_sequence
 from stretch_core.vision.rectify import CameraRectifier
 from stretch_core.vision.ros_messages import (
     COMPRESSED_DEPTH_FORMAT,
-    DeviceClockOffset,
     compressed_depth_payload,
     create_timestamp,
 )
@@ -95,23 +87,21 @@ class LuxonisCameraNode(Node):
             'use_compressed',
             True,
             ParameterDescriptor(description=(
-                "If true, capture MJPEG straight off the camera and republish it on the compressed "
-                "topics. This is the fast path: nothing decodes or re-encodes, and a frame costs a "
-                "fraction of the bandwidth of raw BGR. The raw and rotated topics still work, but "
-                "they are only published while something is subscribed to them, because serving them "
-                "means decoding every frame. The gripper's depth map is the exception: it is published "
-                "on compressedDepth *instead of* image_raw, which does not exist at all while this is "
-                "true."
+                "If true, republish the MJPEG the Stretch Body Server captures on the compressed "
+                "topics as-is. This is the fast path: nothing decodes or re-encodes, and a frame costs a "
+                "fraction of the bandwidth of raw BGR. The raw and rotated topics are only published "
+                "while something is subscribed to them, either way, because serving them means decoding "
+                "every frame. The gripper's depth map is the exception: it is published on "
+                "compressedDepth *instead of* image_raw, which does not exist at all while this is true."
             )),
         )
         self.declare_parameter(
             'use_system_timestamp',
             True,
             ParameterDescriptor(description=(
-                "If true, shift the camera's device timestamps onto the system clock before "
-                "stamping messages. The device clock's steadiness is kept, it is just offset so "
-                "that consumers can compare these stamps against the rest of the system. If "
-                "false, the device timestamp is published as-is."
+                "If true, stamp messages with when the frame was captured on the system clock, so "
+                "that consumers can compare these stamps against the rest of the system. If false, "
+                "on the monotonic clock that the camera driver uses."
             )),
         )
 
@@ -122,7 +112,8 @@ class LuxonisCameraNode(Node):
                 "Frame rate to open the left and right head cameras at, overriding the rate they "
                 "are configured with in stretch4_body's CAMERA_CONFIGS. 0 keeps that rate. The two "
                 "are synced on-device into one stereo pair, so they share a rate; the center camera "
-                "is not in that sync group and always keeps its own."
+                "is not in that sync group and always keeps its own. A camera is open with one "
+                "configuration at a time, so this fails while another program streams it at another rate."
             )),
         )
 
@@ -142,10 +133,6 @@ class LuxonisCameraNode(Node):
         self.stereo_output_size = tuple(size) if len(size) == 2 and min(size) > 0 else None
         self.stereo_max_rate = float(self.get_parameter('stereo_max_rate').value)
         self.stereo_next_t = None
-
-        # The device clock is shared by every camera on the device, so one offset estimator
-        # serves them all and sees more samples than a per-camera one would.
-        self.clock_offset = DeviceClockOffset() if self.use_system_timestamp else None
 
         # Publishers and camera info caches
         self.publishers_topics = {}
@@ -225,6 +212,9 @@ class LuxonisCameraNode(Node):
             self.info_publishers['stereo'] = self.create_publisher(
                 CameraInfo, VisionTopics.gripper_camera_info('stereo'), self.sensor_qos)
             self.camera_info['stereo'] = self.camera_info['right'] # share right camera info for depth
+
+            self.imu_publisher = self.create_publisher(
+                Imu, VisionTopics.gripper_imu(), QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT))
                 
         else:
             self.get_logger().info("Configuring node for Head Cameras Mode")
@@ -263,12 +253,18 @@ class LuxonisCameraNode(Node):
                 self.get_logger().info(
                     "Not publishing a stereo pair: it needs both the left and right head cameras.")
 
-        # Initialize thread state
+        # Every stream is created before any of them is read, so that the Stretch Body Server opens each
+        # camera once with all of them, instead of reopening it for the ones read later.
         self.fatal_error = None
         self.running = True
-        self.publish_thread = threading.Thread(target=self.publish_loop, daemon=True)
-        self.publish_thread.start()
-        
+        self.sensors = SensorClient()
+        publish_loops = self.open_gripper_streams() if self.is_gripper else self.open_head_streams()
+        self.publish_threads = [
+            threading.Thread(target=self.publish_loop, args=(loop,), daemon=True) for loop in publish_loops
+        ]
+        for thread in self.publish_threads:
+            thread.start()
+
         self.get_logger().info('Luxonis camera node initialized')
 
     def load_camera_info_from_enum(self, camera_type):
@@ -309,13 +305,10 @@ class LuxonisCameraNode(Node):
             self.get_logger().error(f'Failed to load calibration for {camera_type.name} via RGBCameras enum: {e}')
             return None
         
-    def publish_loop(self):
-        """Main Image topic publishing loop running in separate thread."""
+    def publish_loop(self, loop):
+        """Runs one stream's publishing loop on its own thread, and shuts the node down if it fails."""
         try:
-            if self.is_gripper:
-                self.publish_gripper_frames()
-            else:
-                self.publish_head_frames()
+            loop()
             if self.running and rclpy.ok(context=self.context):
                 raise RuntimeError("The camera stream ended unexpectedly.")
         except Exception as e:
@@ -442,11 +435,11 @@ class LuxonisCameraNode(Node):
         self.stereo_next_t = t + period if self.stereo_next_t is None else max(self.stereo_next_t + period, t)
         return True
 
-    def create_stamp(self, device_seconds: float):
-        """The frame's timestamp as a ROS Time, on the system clock unless asked otherwise."""
-        if self.clock_offset is not None:
-            device_seconds = self.clock_offset.to_ros(device_seconds)
-        return create_timestamp(device_seconds)
+    def create_stamp(self, system_seconds: float):
+        """A capture time from SensorClient, which is on the system clock, as a ROS Time on the clock asked for."""
+        if not self.use_system_timestamp:
+            system_seconds -= system_clock_offset()
+        return create_timestamp(system_seconds)
 
     def decode_if_needed(self, img_frame):
         """The frame as raw BGR pixels, decoding the bitstream first if the camera handed us one.
@@ -569,54 +562,88 @@ class LuxonisCameraNode(Node):
         info_msg.header.frame_id = frame_id
         self.info_publishers['stereo'].publish(info_msg)
 
-    def publish_gripper_frames(self):
-        self.get_logger().info(f"Starting Gripper Camera Stream (compressed={self.use_compressed})...")
+    def publish_imu(self, history: ImuHistory):
+        """Publishes every reading of the gripper camera's IMU since the previous call."""
+        # SensorClient turns the readings to the gripper's axes. They are published in the camera's optical
+        # frame instead, so that the frame_id below says what their axes are.
+        linear_acceleration = history.linear_acceleration @ OPTICAL_TO_GRIPPER
+        angular_velocity = history.angular_velocity @ OPTICAL_TO_GRIPPER
+        orientation = Rotation.from_quat(history.orientation) * Rotation.from_matrix(OPTICAL_TO_GRIPPER)
+        # ROS expects gravity to be included (REP 145), and the IMU has already removed it.
+        acceleration = linear_acceleration + orientation.inv().apply([0.0, 0.0, STANDARD_GRAVITY])
+        frame_id = VisionFrames.gripper_camera_frame('right')
+        for timestamp, quaternion, rates, accel in zip(
+                history.timestamps, orientation.as_quat(), angular_velocity, acceleration):
+            msg = Imu()
+            msg.header.stamp = self.create_stamp(float(timestamp))
+            msg.header.frame_id = frame_id
+            msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w = quaternion.tolist()
+            msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = rates.tolist()
+            msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = accel.tolist()
+            self.imu_publisher.publish(msg)
 
-        # is_run_pipeline=False keeps frames exactly as the camera produced them: no decode, no
-        # rotation, no extra full-frame copy. Anything that needs raw pixels decodes on demand below.
-        stream_gripper = stream_gripper_camera_compressed if self.use_compressed else stream_gripper_camera
-        generator = stream_gripper(is_rotate=False, is_run_pipeline=False)
+    def publish_while_subscribed(self, open_stream, publishers, publish):
+        """Reads a stream only while something subscribes to one of `publishers`, and passes each frame's data to
+        `publish`. For data that costs something to move even when nobody uses it."""
+        while self.running:
+            if not any(publisher.get_subscription_count() > 0 for publisher in publishers):
+                time.sleep(0.5)
+                continue
+            stream = open_stream()
+            try:
+                for frame in stream:
+                    if not self.running or not any(p.get_subscription_count() > 0 for p in publishers):
+                        break
+                    publish(frame.data)
+            finally:
+                stream.close()  # The camera stays open for the other streams.
 
-        for synced_frame in generator:
+    def open_gripper_streams(self):
+        """Opens the gripper camera's streams, and returns the loops that publish them."""
+        # is_run_pipeline=False keeps frames exactly as the Stretch Body Server captured them: JPEG, not
+        # rotated, no extra full-frame copy. Anything that needs raw pixels decodes on demand.
+        options = dict(is_rotate=False, is_run_pipeline=False)
+        left = self.sensors.camera_gripper_left_compressed(**options)
+        right = self.sensors.camera_gripper_right_compressed(**options)
+        self.get_logger().info(
+            f"Streaming the gripper camera from the Stretch Body Server (compressed={self.use_compressed})...")
+
+        depth_publisher = (self.compressed_depth_publisher if self.compressed_depth_publisher is not None
+                           else self.publishers_topics['stereo'])
+        publish_depth = functools.partial(
+            self.publish_while_subscribed,
+            # Not synced to the images, so that their rate does not depend on whether depth is subscribed to.
+            lambda: self.sensors.camera_gripper_depth(sync=False),
+            [depth_publisher, self.info_publishers['stereo']],
+            lambda depth: self.publish_depth_frame(depth.image, depth.timestamp, depth.frame_number))
+        return [functools.partial(self.publish_gripper_frames, left, right), publish_depth,
+                self.publish_imu_while_subscribed]
+
+    def publish_gripper_frames(self, left_stream, right_stream):
+        for left, right in zip(left_stream, right_stream):
             if not self.running or not rclpy.ok():
                 break
-            if synced_frame is None:
-                continue
+            self.publish_camera_frame(left.data, 'left', VisionFrames.gripper_camera_frame('left'))
+            self.publish_camera_frame(right.data, 'right', VisionFrames.gripper_camera_frame('right'))
 
-            self.publish_camera_frame(synced_frame.left, 'left', VisionFrames.gripper_camera_frame('left'))
-            self.publish_camera_frame(synced_frame.right, 'right', VisionFrames.gripper_camera_frame('right'))
+    def publish_imu_while_subscribed(self):
+        """The IMU sends 100 readings a second, so it is only read while something subscribes to it."""
+        try:
+            self.publish_while_subscribed(
+                lambda: self.sensors.imu_gripper(sync=False), [self.imu_publisher],
+                lambda imu: self.publish_imu(imu.history))
+        except SensorError as error:
+            if not self.running:
+                return
+            # Not every gripper camera has an IMU, and the camera's images are still worth publishing.
+            self.get_logger().error(f"Not publishing the gripper camera's IMU: {error}")
+            while self.running:
+                time.sleep(0.5)
 
-            if synced_frame.depth is not None:
-                self.publish_depth_frame(
-                    synced_frame.depth,
-                    timestamp=synced_frame.right.timestamp if synced_frame.right is not None else synced_frame.timestamp,
-                    frame_number=synced_frame.right.frame_number if synced_frame.right is not None else None,
-                )
-
-    def publish_head_frames(self):
-        self.get_logger().info(f"Starting Head Cameras Stream (compressed={self.use_compressed})...")
-
-        # Decide the correct generator depending on enabled head cameras. See publish_gripper_frames()
-        # for why nothing runs the image pipeline here.
-        if self.use_compressed:
-            single_streams = {
-                'left': stream_left_camera_compressed,
-                'right': stream_right_camera_compressed,
-                'center': stream_center_camera_compressed,
-            }
-            stream_left_right = stream_left_right_camera_compressed
-            stream_left_right_center = stream_left_right_center_camera_compressed
-        else:
-            single_streams = {
-                'left': stream_left_camera,
-                'right': stream_right_camera,
-                'center': stream_center_camera,
-            }
-            stream_left_right = stream_left_right_camera
-            stream_left_right_center = stream_left_right_center_camera
-
-        enabled = [name for name, is_enabled in (('left', self.use_left), ('right', self.use_right), ('center', self.use_center)) if is_enabled]
-
+    def open_head_streams(self):
+        """Opens a stream for the enabled head cameras, and returns the loops that publish them."""
+        # See open_gripper_streams() for why nothing runs the image pipeline here.
+        options = dict(is_rotate=False, is_run_pipeline=False)
         configs = {}
         if self.fps > 0:
             self.get_logger().info(f"Opening the left and right head cameras at {self.fps} fps.")
@@ -625,52 +652,48 @@ class LuxonisCameraNode(Node):
                 for camera_type in (RGBCameras.head_left, RGBCameras.head_right)
             }
 
-        if self.use_left and self.use_right and self.use_center:
-            generator = stream_left_right_center(is_rotate=False, is_run_pipeline=False, configs=configs)
-        elif self.use_left and self.use_right:
-            generator = stream_left_right(is_rotate=False, is_run_pipeline=False, configs=configs)
-        elif len(enabled) == 1:
-            generator = single_streams[enabled[0]](
-                is_rotate=False,
-                is_run_pipeline=False,
-                config=configs.get(self.camera_types[enabled[0]].base),
-            )
-        else:
-            raise RuntimeError(f"Unsupported head camera combination: {enabled or 'none selected'}!")
+        streams = []
+        if self.use_left and self.use_right:
+            streams.append(self.sensors.camera_left_right_compressed(configs=configs, **options))
+        elif self.use_left:
+            streams.append(self.sensors.camera_left_compressed(config=configs.get(RGBCameras.head_left), **options))
+        elif self.use_right:
+            streams.append(self.sensors.camera_right_compressed(config=configs.get(RGBCameras.head_right), **options))
+        if self.use_center:
+            # Not synced to left and right, so that the slower center camera does not hold them back.
+            streams.append(self.sensors.camera_center_compressed(sync=False, **options))
+        if not streams:
+            raise RuntimeError("No head camera is enabled. Set use_left, use_right or use_center to true.")
 
-        for frame in generator:
+        self.get_logger().info(
+            f"Streaming the head cameras from the Stretch Body Server (compressed={self.use_compressed})...")
+        return [functools.partial(self.publish_head_frames, stream) for stream in streams]
+
+    def publish_head_frames(self, stream):
+        for sensor_frame in stream:
             if not self.running or not rclpy.ok():
                 break
-            if frame is None:
-                continue
-
-            def publish_head_image_and_info(img_frame, camera_name):
-                return self.publish_camera_frame(
-                    img_frame,
-                    camera_name,
-                    VisionFrames.camera_frame(camera_name),
-                    rotate_k=VisionFrames.camera_frame_number_of_rotations(camera_name),
-                )
-
-            # Check if it is a SyncedImageFrame or a single ImageFrame
-            if hasattr(frame, 'left') or hasattr(frame, 'right') or hasattr(frame, 'center'):
-                # SyncedImageFrame
-                decoded = {}
-                if self.use_left and hasattr(frame, 'left'):
-                    decoded['left'] = publish_head_image_and_info(frame.left, 'left')
-                if self.use_right and hasattr(frame, 'right'):
-                    decoded['right'] = publish_head_image_and_info(frame.right, 'right')
-                if self.use_center and hasattr(frame, 'center'):
-                    publish_head_image_and_info(frame.center, 'center')
+            frame = sensor_frame.data
+            if isinstance(frame, SyncedImageFrame):
+                decoded = {side: self.publish_head_frame(getattr(frame, side), side) for side in ('left', 'right')}
                 self.publish_head_stereo_pair(frame, decoded)
             else:
-                # Single ImageFrame
-                publish_head_image_and_info(frame, enabled[0])
+                self.publish_head_frame(frame, frame.camera.removeprefix('head_'))
+
+    def publish_head_frame(self, img_frame, camera_name: str):
+        return self.publish_camera_frame(
+            img_frame,
+            camera_name,
+            VisionFrames.camera_frame(camera_name),
+            rotate_k=VisionFrames.camera_frame_number_of_rotations(camera_name),
+        )
 
     def destroy_node(self):
         self.running = False
-        if hasattr(self, 'publish_thread') and self.publish_thread.is_alive():
-            self.publish_thread.join(timeout=1.0)
+        if hasattr(self, 'sensors'):
+            self.sensors.stop()  # Ends the streams that the publishing threads wait on.
+        for thread in getattr(self, 'publish_threads', []):
+            thread.join(timeout=1.0)
         super().destroy_node()
 
 

@@ -80,6 +80,31 @@ for pc_frame in stream_lidar_points_left():
         rr.log("pointcloud", rr.Points3D(pc_frame.points))
 ```
 
+### Starting the Nodes for You
+
+The streams above wait for a topic that some node already publishes. To have the node started when nothing publishes the topic yet, use `StreamManager.ensure_topics_running()`:
+
+```python
+from stretch_python_bridge import StreamManager, stream_camera_left_compressed
+
+manager = StreamManager()
+left_stream = stream_camera_left_compressed(stream_manager=manager)
+
+# Launches the nodes for all of the manager's topics that nothing publishes yet,
+# here luxonis.launch.py, and returns once every topic has a publisher.
+manager.ensure_topics_running()
+
+for frames in manager.stream():
+    left = manager.get(left_stream, block=False)
+    if left is not None:
+        print(f"Got a frame with timestamp: {left.timestamp}")
+        break
+
+manager.close()  # Also stops any nodes that ensure_topics_running() launched
+```
+
+Pass a topic, such as `manager.ensure_topics_running("/lidar_points_left")`, to only check that one. It knows which `stretch_core` launch file publishes each camera and lidar topic. Nodes that were already running are never restarted or stopped. `StreamManager.is_topic_running()` only does the check.
+
 ### Examples:
 
 * [Lidar Pointcloud with intensity coloring](https://github.com/hello-robot/stretch4_ros2/blob/jazzy/stretch_python_bridge/examples/lidar_pointcloud.py)
@@ -298,7 +323,7 @@ Returned by `tf_stream`.
 
 ### `ImuFrame`
 
-Returned by `imu_stream`, `stream_gripper_imu`.
+Returned by `imu_stream`, `stream_gripper_imu`. The gripper IMU sends 100 readings per second while something is subscribed to it, and nothing otherwise. `StreamManager.stream()` only gives you the latest of them, so use `StreamManager.messages()` if you need every one.
 
 * `orientation: np.ndarray`: 1D array natively ordered as `[x, y, z, w]`.
 * `angular_velocity: np.ndarray`: 1D array ordered as `[x, y, z]`.
