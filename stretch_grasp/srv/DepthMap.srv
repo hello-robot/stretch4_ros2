@@ -1,0 +1,11 @@
+# Distance and accuracy of what ~/pixel_to_point would find, over a grid of a camera's image.
+
+string camera     # as in PixelToPoint
+uint16 columns
+uint16 rows
+---
+bool success
+string message
+# Row by row, for the center of each cell of the image as the camera publishes it.
+uint8[] distance  # from the camera, in units of 2 cm. 0 where there is no depth.
+uint8[] error     # in cm
