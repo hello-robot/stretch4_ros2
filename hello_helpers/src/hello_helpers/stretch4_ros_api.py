@@ -185,6 +185,8 @@ class Stretch4ROSDriver(Node, ABC):
 
         # When each joint moving under velocity control was last sent a velocity command;
         self._velocity_command_times = {}
+        # Joints asked to go faster than their limit: {joint: (requested, sent, time)}
+        self._limited_velocities = {}
 
         # Callback groups
         self.main_group = ReentrantCallbackGroup()
@@ -1019,13 +1021,15 @@ class Stretch4ROSDriver(Node, ABC):
                 except Exception:
                     vel_limit = None
                 
+                self._limited_velocities.pop(joint_name, None)
                 if vel_limit is not None and abs(goal) > vel_limit:
                     self.logger.warn(
                         f"Velocity command {goal} for joint {joint_name} exceeds its limit "
                         f"joint_limit.{joint_name}.velocity ({vel_limit}); limiting it.",
                         throttle_duration_sec=self.MODE_WARNING_PERIOD_S,
                     )
-                    goal = float(np.clip(goal, -vel_limit, vel_limit))
+                    requested, goal = goal, float(np.clip(goal, -vel_limit, vel_limit))
+                    self._limited_velocities[joint_name] = (requested, goal, self.get_clock().now())
                 self.set_joint_velocity(joint_name, goal, a = a)
                 succeeded = True
                 if goal != 0.0:

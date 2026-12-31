@@ -9,10 +9,12 @@ from hello_helpers.joy_conversion import (
     get_default_gamepad_state,
     unpack_gamepad_state_to_joy,
 )
+from hello_helpers.velocity_change_reason import get_reason
 from rclpy.duration import Duration
 from rclpy.parameter import Parameter
 from std_srvs.srv import Trigger
 from stretch4_body.core.robot_params import RobotParams
+from stretch4_body.core.velocity_change import NO_CHANGE
 from stretch_core.stretch_driver import StretchDriver
 
 
@@ -270,6 +272,45 @@ def test_wrist_velocity_uses_velocity_mode() -> None:
         driver.push_robot_command()
         assert robot.end_of_arm.set_velocity.call_args.args[:2] == ('wrist_yaw', 0.0)
         robot.end_of_arm.move_by.assert_not_called()
+
+
+def test_velocity_changes_published() -> None:
+    """A joint that is slowed down is listed with the velocity requested, the velocity sent and
+    the reason. It is removed once it gets the velocity requested. stretch4_body reports each
+    joint's change in its own status['velocity_change'], and NO_CHANGE while there is none."""
+    with _mock_driver(WRISTS) as (driver, robot):
+        lift, wrist_yaw = robot.status['lift'], robot.status['end_of_arm']['wrist_yaw']
+
+        def changes(lift_change: dict = NO_CHANGE, wrist_yaw_change: dict = NO_CHANGE) -> dict:
+            lift['velocity_change'], wrist_yaw['velocity_change'] = dict(lift_change), dict(wrist_yaw_change)
+            msg = driver.get_velocity_changes(robot.status, driver.get_clock().now().to_msg())
+            assert all(v.interface_names == ['requested', 'sent', 'reason'] for v in msg.interface_values)
+            return {joint: (get_reason(v.values[2]), *v.values[:2])
+                    for joint, v in zip(msg.joint_names, msg.interface_values, strict=True)}
+
+        driver.set_parameters([Parameter('joint_mode.lift_joint', Parameter.Type.STRING, 'velocity')])
+        limit = driver.get_parameter('joint_limit.lift_joint.velocity').value
+        braking = {'requested': limit, 'sent': 0.1, 'reason': 'limit_brake', 'ts': 0.0}
+
+        driver.check_and_set_vel('lift_joint', 0.05)
+        assert changes() == {}
+        assert changes(braking) == {'lift_joint': ('LIMIT_BRAKE', limit, 0.1)}
+
+        driver.check_and_set_vel('lift_joint', 2.0)
+        assert changes() == {'lift_joint': ('MAX_SPEED', 2.0, limit)}
+        assert changes(braking) == {'lift_joint': ('LIMIT_BRAKE', 2.0, 0.1)}
+        assert changes({**braking, 'reason': 'added_later'}) == {'lift_joint': ('UNKNOWN', 2.0, 0.1)}
+
+        driver.check_and_set_vel('lift_joint', 0.05)
+        assert changes() == {}
+
+        # The wrist joints report in their own status, under end_of_arm
+        contact = {'requested': 0.5, 'sent': 0.0, 'reason': 'guarded_contact', 'ts': 0.0}
+        assert changes(wrist_yaw_change=contact) == {'wrist_yaw_joint': ('GUARDED_CONTACT', 0.5, 0.0)}
+
+        # A stretch4_body without velocity_change in the joint status reports nothing
+        del lift['velocity_change'], wrist_yaw['velocity_change']
+        assert driver.get_velocity_changes(robot.status, driver.get_clock().now().to_msg()).joint_names == []
 
 
 def test_teleop_left_trigger_slows_joints() -> None:
