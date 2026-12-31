@@ -21,6 +21,7 @@ import pytest  # noqa: E402
 import rclpy  # noqa: E402
 from rclpy.action import ActionClient, ActionServer, CancelResponse  # noqa: E402
 from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
+from rclpy.duration import Duration  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
@@ -112,6 +113,7 @@ class FakeRobot(Node):
         self.table = None           # (x, y, heading): its edge is through x, y, across heading
         self.closest = math.inf     # the base ever got to it
         self.has_lidar = True
+        self.scan_offset = 0.0      # s added to scan stamps, as a lidar clock that is off would
         self.nav_goals = []
         self.events = []
         self.speeds = {}            # last speed asked of each joint
@@ -152,7 +154,8 @@ class FakeRobot(Node):
         scan = LaserScan(angle_min=-math.pi, angle_max=math.pi, angle_increment=math.radians(0.5),
                          range_min=0.1, range_max=30.0)
         scan.header.frame_id = 'base_footprint'
-        scan.header.stamp = self.get_clock().now().to_msg()
+        scan.header.stamp = (self.get_clock().now()
+                             + Duration(seconds=self.scan_offset)).to_msg()
         angles = scan.angle_min + scan.angle_increment * np.arange(721)
         ranges = np.full(721, np.inf)
         if self.table is not None:
@@ -393,11 +396,37 @@ def test_ignores_obstacles_without_avoidance(rig):
     assert outcome.result.success, outcome.result.message
 
 
-def test_refuses_to_drive_without_lidar(rig):
+def test_refuses_to_move_without_lidar(rig):
     rig.robot.has_lidar = False
     time.sleep(1.6)
+    outcome = rig.run(NEAR)  # only turns: the collision monitor would stop that too
+    assert not outcome.result.success and 'No lidar scans' in outcome.result.message
+    assert not rig.robot.events and not rig.robot.topics_used
+
+
+@pytest.mark.parametrize('offset, expected', [(20.0, 'in the future'), (-5.0, 's old')])
+def test_refuses_to_move_with_mistimed_scans(rig, offset, expected):
+    rig.robot.scan_offset = offset
+    time.sleep(1.6)
     outcome = rig.run(FAR)
-    assert not outcome.result.success and 'lidar' in outcome.result.message
+    assert not outcome.result.success and expected in outcome.result.message
+    assert 'PTP' in outcome.result.message
+    assert not rig.robot.events and not rig.robot.topics_used
+
+
+def test_stops_when_scans_stop(rig):
+    stages = []
+    handle = rig.send(FAR, stages=stages)
+    deadline = time.monotonic() + 20
+    while 'driving to the object' not in stages and time.monotonic() < deadline:
+        time.sleep(0.01)
+    rig.robot.has_lidar = False
+    outcome = rig.wait(handle.get_result_async())
+    assert not outcome.result.success and 'No lidar scans' in outcome.result.message
+    time.sleep(0.1)
+    base = rig.robot.base
+    time.sleep(0.3)
+    assert rig.robot.base == base
 
 
 def test_cancel_while_driving(rig):

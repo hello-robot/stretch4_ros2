@@ -34,7 +34,7 @@ class PregraspPlan:
 class PregraspPlanner:
     """Plan pre-grasp poses with stretch4_kinematics."""
 
-    def __init__(self, standoff=0.15, nominal_arm=0.275, arm_tolerance=0.05,
+    def __init__(self, standoff=0.05, nominal_arm=0.275, arm_tolerance=0.05,
                  pitches=(0.35, 0.0, 0.8, 1.2), min_height=0.05, min_target_distance=0.3,
                  use_calibrated_urdf=True):
         self.standoff = standoff

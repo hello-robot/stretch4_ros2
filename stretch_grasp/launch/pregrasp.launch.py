@@ -1,6 +1,8 @@
 """Click-to-pregrasp, with the cameras, lidars, driver and navigation it needs."""
 
-from hello_helpers.launch_utils import launch_singleton
+import os
+
+from hello_helpers.launch_utils import check_launch_singleton, launch_singleton
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -16,11 +18,35 @@ BOOL = ['true', 'false']
 
 
 def include(package, launch_file, **arguments):
-    """Include a launch file, keeping its arguments from leaking into later includes."""
+    """
+    Include a launch file with only the given arguments, as plain strings.
+
+    Not forwarding this file's own arguments matters: params_file, for one, would otherwise
+    replace the included file's own params_file, such as the collision monitor's. That is also
+    why the arguments must be strings: a LaunchConfiguration of this file's would be evaluated
+    after they are cleared, and not be found.
+    """
     return GroupAction([IncludeLaunchDescription(
         PathJoinSubstitution([FindPackageShare(package), 'launch', launch_file]),
         launch_arguments=arguments.items(),
-    )])
+    )], forwarding=False)
+
+
+def check_no_driver():
+    """
+    Fail if something else already runs the driver, such as web teleop or Nav2.
+
+    Their driver would be reused, but not the rest: a second collision monitor, with the same
+    name as theirs, never becomes active.
+    """
+    try:
+        driver_free = check_launch_singleton('stretch_core/stretch_driver.launch.py', acquire=False)
+    except Exception:
+        return  # without stretch4_body there is no lock to check
+    if not driver_free:
+        raise RuntimeError(
+            'The robot driver is already running, from another launch such as web teleop or '
+            'navigation. Stop it, or pass launch_robot:=false to start only the pre-grasp nodes')
 
 
 def launch_setup(context):
@@ -29,16 +55,21 @@ def launch_setup(context):
 
     use_nav2 = flag('use_nav2')
     use_avoidance = flag('use_obstacle_avoidance')
-    map_yaml = LaunchConfiguration('map').perform(context)
+    # The shell leaves a ~ after map:= as it is, and the map server would look for that folder.
+    map_yaml = os.path.expanduser(LaunchConfiguration('map').perform(context))
 
     actions = []
     if flag('launch_robot'):
+        check_no_driver()
         if use_nav2:
             if not map_yaml:
                 raise RuntimeError('use_nav2:=true needs a map: pass map:=<path to the map yaml>')
+            if not os.path.isfile(map_yaml):
+                raise RuntimeError(f'There is no map at {map_yaml}')
             # Brings up the driver, the lidars and the collision monitor too.
             actions.append(include('stretch_nav2', 'navigation_mppi.launch.py',
-                                   map=map_yaml, use_rviz=LaunchConfiguration('use_rviz')))
+                                   map=map_yaml,
+                                   use_rviz=LaunchConfiguration('use_rviz').perform(context)))
         elif use_avoidance:
             # Brings up the driver and the lidars too.
             actions.append(include('stretch_nav2', 'collision_monitor.launch.py'))

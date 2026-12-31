@@ -124,7 +124,9 @@ class PregraspServer(Node):
         self.is_homed = None
         self.is_runstopped = None
         self.obstacles = None        # (N, 2) in the odometry frame
-        self.obstacles_stamp = None
+        self.obstacles_stamp = None  # when the last usable scan arrived
+        self.scan_received = None    # when the last scan arrived, usable or not
+        self.scan_problem = None     # why the last scan was not usable
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(JointState, '/joint_states', self.on_joint_states, 1,
                                  callback_group=group)
@@ -180,13 +182,24 @@ class PregraspServer(Node):
         self.joints_stamp = time.monotonic()
 
     def on_scan(self, scan):
+        self.scan_received = time.monotonic()
+        # The collision monitor ignores scans whose stamps are off like this, and then stops the
+        # base. The lidars stamp scans with their own clocks, which PTP keeps in step.
+        age = (self.get_clock().now() - Time.from_msg(scan.header.stamp)).nanoseconds * 1e-9
+        if abs(age) > SCAN_STALE_AFTER:
+            when = f'{age:.1f} s old' if age > 0 else f'stamped {-age:.1f} s in the future'
+            self.scan_problem = (f'Lidar scans are {when}: check that the lidar clocks are '
+                                 'synchronized with PTP')
+            self.get_logger().warning(self.scan_problem, throttle_duration_sec=10.0)
+            return
         try:
             # Where the robot was when the scan was taken, not where it is now.
             transform = self.tf_buffer.lookup_transform(
                 self.param('odom_frame'), scan.header.frame_id, Time.from_msg(scan.header.stamp),
                 timeout=Duration(seconds=0.1))
         except tf2_ros.TransformException as e:
-            self.get_logger().warning(f'Cannot use a lidar scan: {e}', throttle_duration_sec=10.0)
+            self.scan_problem = f'Cannot use lidar scans: {e}'
+            self.get_logger().warning(self.scan_problem, throttle_duration_sec=10.0)
             return
         ranges = np.asarray(scan.ranges, dtype=np.float64)
         angles = scan.angle_min + scan.angle_increment * np.arange(len(ranges))
@@ -195,11 +208,28 @@ class PregraspServer(Node):
             [np.cos(angles[seen]), np.sin(angles[seen]), np.zeros(seen.sum())])
         self.obstacles = transform_points(transform_to_matrix(transform.transform), points)[:, :2]
         self.obstacles_stamp = time.monotonic()
+        self.scan_problem = None
+
+    def check_scans(self):
+        """
+        Raise if obstacle avoidance has no recent lidar scan to go on.
+
+        Without one the collision monitor holds the base still, which would otherwise look
+        like something blocking it.
+        """
+        now = time.monotonic()
+        if self.obstacles_stamp is not None and now - self.obstacles_stamp <= SCAN_STALE_AFTER:
+            return
+        if self.scan_received is None or now - self.scan_received > SCAN_STALE_AFTER:
+            raise PregraspFailed(
+                f"No lidar scans on {self.param('scan_topic')}, which obstacle avoidance needs. "
+                'Check that the lidars are running')
+        raise PregraspFailed(
+            f"{self.scan_problem or 'Lidar scans cannot be used'}. Obstacle avoidance needs them")
 
     def clearance(self, base, velocity, gripper_tip):
         """Return the gap to what is ahead of a base at (x, y, yaw) in the odometry frame."""
-        if self.obstacles_stamp is None or time.monotonic() - self.obstacles_stamp > SCAN_STALE_AFTER:
-            raise PregraspFailed('No lidar scans, which obstacle avoidance needs')
+        self.check_scans()
         c, s = math.cos(base[2]), math.sin(base[2])
         # Row vectors times this is the inverse rotation.
         points = (self.obstacles - base[:2]) @ np.array([[c, -s], [s, c]])
@@ -304,6 +334,7 @@ class PregraspServer(Node):
         self.check_robot()
         if use_avoidance:
             self.check_collision_monitor()
+            self.check_scans()
         self.use_avoidance = use_avoidance
         self.base_pub = self.monitored_cmd_vel_pub if use_avoidance else self.cmd_vel_pub
 
@@ -547,6 +578,8 @@ class PregraspServer(Node):
             while True:
                 self.check_canceled()
                 self.check_robot()
+                if self.use_avoidance:
+                    self.check_scans()  # turning too: the collision monitor stops that as well
                 base = self.base_pose()
                 x, y, yaw = relative_2d(base, goal)
                 distance = math.hypot(x, y)
