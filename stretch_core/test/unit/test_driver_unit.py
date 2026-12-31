@@ -1,7 +1,14 @@
 import contextlib
+import time
 import unittest.mock as mock
 from collections.abc import Callable, Iterator
 
+import rclpy
+from hello_helpers.joy_conversion import (
+    STRETCH_JOY_FRAME_ID,
+    get_default_gamepad_state,
+    unpack_gamepad_state_to_joy,
+)
 from rclpy.duration import Duration
 from rclpy.parameter import Parameter
 from std_srvs.srv import Trigger
@@ -250,6 +257,36 @@ def test_velocity_timeout_can_be_disabled() -> None:
         assert _last_lift_velocity(robot) == 0.02
 
 
+def test_wrist_velocity_uses_velocity_mode() -> None:
+    """A wrist joint in velocity mode is sent to end_of_arm.set_velocity, not move_by."""
+    with _mock_driver(end_of_arm_joints=['wrist_yaw', 'wrist_pitch', 'wrist_roll']) as (driver, robot):
+        driver.set_parameters([Parameter('joint_mode.wrist_yaw_joint', Parameter.Type.STRING, 'velocity')])
+
+        assert driver.check_and_set_vel('wrist_yaw_joint', 0.5)
+        driver.push_robot_command()
+        assert robot.end_of_arm.set_velocity.call_args.args[:2] == ('wrist_yaw', 0.5)
+
+        assert driver.check_and_set_vel('wrist_yaw_joint', 0.0)
+        driver.push_robot_command()
+        assert robot.end_of_arm.set_velocity.call_args.args[:2] == ('wrist_yaw', 0.0)
+        robot.end_of_arm.move_by.assert_not_called()
+
+
+def test_teleop_left_trigger_slows_joints() -> None:
+    """In teleop mode, the gamepad's left trigger slows the joints down."""
+    with _mock_driver() as (driver, robot):
+        driver.gamepad_teleop.use_devices['lift'] = True
+        speeds = []
+        for trigger in (0.0, 1.0):
+            state = get_default_gamepad_state()
+            state.update(top_pad_pressed=True, left_trigger_pulled=trigger)
+            joy = unpack_gamepad_state_to_joy(state)
+            joy.header.frame_id = STRETCH_JOY_FRAME_ID
+            driver.handle_joy(joy)
+            speeds.append(robot.lift.set_velocity.call_args.args[0])
+        assert 0 < speeds[1] < 0.5 * speeds[0]
+
+
 def test_acceleration_limits_set_at_startup() -> None:
     """The driver's startup set_parameters call fills in every joint_limit.*.acceleration
     with stretch4_body's max acceleration; the trajectory server otherwise falls back to 12.0."""
@@ -274,3 +311,31 @@ def test_acceleration_limit_rejects_non_positive_values() -> None:
                 assert not driver.set_parameters([Parameter(name, Parameter.Type.DOUBLE, bad)])[0].successful, \
                     f"{name} = {bad}"
             assert driver.get_parameter(name).value == 0.5, name
+
+
+def test_joint_jog_converter_sends_wrist_velocities() -> None:
+    """A wrist JointJog on the deprecated joint_vel topic is forwarded as a velocity, in velocity
+    mode, and stopped after its duration; a gripper one stays a position command."""
+    from control_msgs.msg import JointJog
+    from stretch_core.joint_jog_converter import JointJogConverter
+
+    if not rclpy.ok():
+        rclpy.init()
+    node = JointJogConverter()
+    try:
+        node.vel_pub, node.pos_pub = mock.Mock(), mock.Mock()
+        node._joint_modes = {'wrist_yaw_joint': 'velocity', 'gripper_joint': 'position'}
+        node._gripper_position = 0.1
+
+        node.joint_jog_callback(JointJog(
+            joint_names=['wrist_yaw_joint', 'gripper_joint'], velocities=[0.3, 0.2], duration=0.1))
+        sent = node.vel_pub.publish.call_args.args[0]
+        assert (sent.name, list(sent.velocity)) == (['wrist_yaw_joint'], [0.3])
+        assert node.pos_pub.publish.call_args.args[0].name == ['gripper_joint']
+
+        time.sleep(0.2)
+        node.watchdog_callback()
+        sent = node.vel_pub.publish.call_args.args[0]
+        assert (sent.name, list(sent.velocity)) == (['wrist_yaw_joint'], [0.0])
+    finally:
+        node.destroy_node()
