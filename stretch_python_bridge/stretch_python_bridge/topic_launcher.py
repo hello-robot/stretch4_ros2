@@ -15,8 +15,6 @@ from stretch_core.vision.vision_topics import VisionTopics
 DISCOVERY_TIMEOUT_S = 3.0
 """How long a node that just started may take to see publishers that were already there."""
 LAUNCH_TIMEOUT_S = 60.0
-USB_RECONNECT_S = 5.0
-"""A Luxonis camera drops off the USB bus for a few seconds after the process using it exits."""
 
 
 @dataclass
@@ -87,10 +85,10 @@ class TopicLauncher:
             if running is not None and running.process.poll() is None:
                 if running.arguments == arguments:
                     continue
-                # Ours, but without the center camera. A camera's streams cannot be changed while it runs.
+                # Ours, but without the center camera. A node's streams cannot be changed while it runs. The
+                # Stretch Body Server keeps the camera open, so the new node can start right away.
                 self._node.get_logger().info(f"Restarting {launch_file} with {' '.join(arguments)}.")
                 self._stop_launch(launch_file)
-                time.sleep(USB_RECONNECT_S)
             self._launch(launch_file, arguments)
 
         missing = self._wait_for_publishers(topics, timeout)

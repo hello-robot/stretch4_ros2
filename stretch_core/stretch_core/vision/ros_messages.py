@@ -1,5 +1,3 @@
-import time
-
 import cv2
 import numpy as np
 import ros2_numpy
@@ -130,13 +128,3 @@ def create_timestamp(epoch_seconds:float):
     stamp.sec = int(epoch_seconds)
     stamp.nanosec = int((epoch_seconds - stamp.sec) * 1e9)
     return stamp
-
-
-def monotonic_to_system_time(timestamp: float) -> float:
-    """Maps Luxonis timestamps onto the ROS system clock.
-
-    DepthAI already syncs them to this computer's monotonic clock, so the offset is known exactly. Do not
-    estimate it from when frames arrive: that adds the camera's latency (41 ms for the head cameras, 70 ms
-    for the gripper camera) to every stamp, which puts images out of step with the lidars and joint states.
-    """
-    return timestamp + (time.time() - time.monotonic())

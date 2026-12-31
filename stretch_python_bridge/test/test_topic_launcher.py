@@ -34,7 +34,6 @@ class FakeNode:
 def launcher(monkeypatch):
     """A TopicLauncher whose launches are idle processes that publish the topics of their launch file at once."""
     monkeypatch.setattr(topic_launcher, "DISCOVERY_TIMEOUT_S", 0.0)
-    monkeypatch.setattr(topic_launcher, "USB_RECONNECT_S", 0.0)
     node = FakeNode()
     launcher = TopicLauncher(node)
     launcher.commands = []

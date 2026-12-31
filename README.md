@@ -44,6 +44,7 @@ Below is an unordered list of common or useful ROS2 commands:
   * List/read them: `ros2 param list /stretch_driver` and `ros2 param get /stretch_driver joint_velocity.lift_joint`
 * Start Lidars: `ros2 launch stretch_core dual_hesai.launch.py`
 * Start Cameras: `ros2 launch stretch_core luxonis.launch.py use_center:=true use_left:=true use_right:=true` for the head cameras and `ros2 launch stretch_core gripper_camera.launch.py` for the gripper camera.
+  * They read the cameras through the Stretch Body Server with stretch4_body's `SensorClient`, so other programs can stream the same cameras at the same time. Check that the server is running with `stretch_body_server --status`.
 * Navigation (See [https://docs.hello-robot.com/stretch4\_docs/working-with-stretch/getting-started/demo-mapping-and-navigation#set-a-navigation-goal](https://docs.hello-robot.com/stretch4_docs/working-with-stretch/getting-started/demo-mapping-and-navigation#set-a-navigation-goal)):
   * Start Mapping: `ros2 launch stretch_nav2 offline_mapping.launch.py` and `stretch_gamepad_teleop`
   * Save a map: `ros2 run nav2_map_server map_saver_cli -f ${HELLO_FLEET_PATH}/maps/<map_name>`
