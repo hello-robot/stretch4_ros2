@@ -302,6 +302,24 @@ If the robot can see the calibration tag, AMCL will automatically ingest this in
 
 ---
 
+## Automatic Localization and Localization Check
+
+One node (`localization_tools`) that runs next to AMCL on a saved map. Off by default; enable with `use_localization_tools:=True'. Parameters: `config/localization.yaml`.
+
+**Find the robot on the map** (robot standing still). Publishes the pose to `/initialpose` only if it is a clear, unambiguous match:
+
+```bash
+ros2 service call /static_global_localization/localize std_srvs/srv/Trigger
+```
+
+**Check the current pose.** It scores the scan against the map after every `/initialpose` and on request. A correct pose scores about 0.6, a wrong one under 0.4. Results are on `/localization/score`, `/localization/is_localized` and `/localization/status`.
+
+```bash
+ros2 service call /localization/check std_srvs/srv/Trigger
+```
+
+---
+
 ## Autodocking
 
 The `docking_server` node implements the standard Nav2 `DockRobot` action on `/dock_robot`, so existing Nav2 docking clients work against it unchanged. The full definition of DockRobot is available at [this url](https://api.nav2.org/actions/jazzy/dockrobot.html).
