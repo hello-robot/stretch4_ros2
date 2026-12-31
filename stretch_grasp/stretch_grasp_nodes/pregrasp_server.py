@@ -92,6 +92,9 @@ class PregraspServer(Node):
         self.declare_parameter('arm_tolerance', 0.05)        # m beyond that, to save driving up
         self.declare_parameter('staging_distance', 0.3)      # m, final approach with the arm raised
         self.declare_parameter('max_straight_drive', 2.5)    # m, without Nav2
+        # The arm is retracted first for base motions bigger than these, and for Nav2.
+        self.declare_parameter('retract_drive_distance', 0.5)  # m
+        self.declare_parameter('retract_turn_angle', 0.5)      # rad
         self.declare_parameter('linear_speed', 0.056)        # m/s, base, lift and arm
         self.declare_parameter('turn_speed', 0.2)            # rad/s, base
         self.declare_parameter('wrist_speed', 0.53)          # rad/s
@@ -354,6 +357,10 @@ class PregraspServer(Node):
         self.fill_pregrasp_pose(result, target, plan)
         self.set_position_mode()
 
+        if self.joints['arm'] > 0.02 and self.is_big_motion(plan, use_nav2):
+            self.stage('retracting arm')
+            self.move_joints({'arm': 0.0})
+
         if plan.drives and use_nav2:
             self.stage('navigating to the object')
             self.navigate(compose_2d(self.base_pose(), self.staging_pose(plan, staging_distance)))
@@ -419,6 +426,18 @@ class PregraspServer(Node):
 
     def in_base(self, target):
         return transform_points(np.linalg.inv(self.odom_to_base()), target[None])[0]
+
+    def is_big_motion(self, plan, use_nav2):
+        """
+        Whether the base moves far enough that the arm should be retracted first.
+
+        An extended arm sweeps a wide arc as the base turns, and nothing checks what it sweeps
+        through. Nav2 does not know about the arm at all, and its path is not known beforehand.
+        """
+        distance = math.hypot(plan.base[0], plan.base[1]) if plan.drives else 0.0
+        return ((plan.drives and use_nav2)
+                or distance > self.param('retract_drive_distance')
+                or abs(plan.base[2]) > self.param('retract_turn_angle'))
 
     def staging_pose(self, plan, distance):
         """

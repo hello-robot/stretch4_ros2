@@ -38,6 +38,7 @@ ros2 launch stretch_grasp pregrasp.launch.py use_obstacle_avoidance:=false
 
 It aims for the arm to be about half extended, which leaves it room to close in on the object. If the object is already within that reach, the base only turns. Otherwise:
 
+1. Retract the arm, if the base is going to drive more than 50 cm, turn more than 30 degrees, or use Nav2.
 1. Drive to 30 cm short of the final position, with Nav2 or in a straight line.
 1. Raise the arm to the height of the object.
 1. Drive the last 30 cm.
@@ -45,7 +46,7 @@ It aims for the arm to be about half extended, which leaves it room to close in 
 
 If something blocks the base but the arm can still reach, it carries on from there.
 
-The arm stays as it is while the base drives and turns. With obstacle avoidance, the base keeps the gripper clear of what is ahead of it, but nothing checks what the arm sweeps through as the base turns.
+For smaller motions the arm stays as it is while the base drives and turns. With obstacle avoidance, the base keeps the gripper clear of what is ahead of it, but nothing checks what the arm sweeps through as the base turns. The thresholds are `retract_drive_distance` and `retract_turn_angle` in the config.
 
 With obstacle avoidance, the base stops 10 cm short of anything in front of it, as seen in `/scan_filtered`. On the way to the object this includes the gripper, which sticks out in front of the base. On the last 30 cm the arm is above the table, so only the base counts.
 

@@ -315,11 +315,27 @@ def test_drive_without_nav2_through_the_collision_monitor(rig):
     assert rig.gripper_error(FAR) < 0.03
     assert rig.robot.topics_used == {'monitored'}
     assert rig.robot.nav_goals == []
-    # Not retracted before driving: raised short of the final pose, extended last.
-    raised, *_, extend = [e for e in rig.robot.events if e[0] == 'arm']
-    assert raised == rig.robot.events[0] and extend[1] == ('arm_joint',)
+    # Retracted before a long drive, raised short of the final pose, extended last.
+    retract, raised, *_, extend = [e for e in rig.robot.events if e[0] == 'arm']
+    assert retract[1] == ('arm_joint',) and extend[1] == ('arm_joint',)
     assert 'lift_joint' in raised[1]
     assert math.dist(raised[2][:2], extend[2][:2]) == pytest.approx(0.3, abs=0.05)
+
+
+@pytest.mark.parametrize('relative, retracts', [
+    ((0.75, 0.1, 0.8), False),   # in reach, turning a little
+    ((1.1, 0.0, 0.8), False),    # a short drive straight ahead
+    ((-0.7, 0.2, 0.9), True),    # in reach, but behind the robot: a big turn
+    ((2.0, 0.5, 0.8), True),     # a long drive
+])
+def test_retracts_the_arm_only_for_big_motions(rig, relative, retracts):
+    x, y, _ = compose_2d(rig.robot.base, (relative[0], relative[1], 0.0))
+    target = (x, y, relative[2])
+    stages = []
+    outcome = rig.wait(rig.send(target, stages=stages).get_result_async())
+    assert outcome.result.success, outcome.result.message
+    assert rig.gripper_error(target) < 0.03
+    assert ('retracting arm' in stages) == retracts
 
 
 def test_drive_without_avoidance(rig):
@@ -356,7 +372,7 @@ def test_blocked_short_of_the_object(rig):
     outcome = rig.run(FAR)
     assert outcome.status == GoalStatus.STATUS_ABORTED
     assert 'in the way' in outcome.result.message
-    assert rig.robot.events == []  # the arm did not move
+    assert [e[1] for e in rig.robot.events] == [('arm_joint',)]  # only the retraction
 
 
 def test_blocked_within_reach_makes_up_for_it_with_the_arm(rig):
@@ -386,8 +402,8 @@ def test_does_not_touch_a_table_it_cannot_reach_over(rig):
     outcome = rig.run(FAR)
     assert not outcome.result.success and 'in the way' in outcome.result.message
     # The gripper sticks out in front of the base, and stops first.
-    assert 0.3 < rig.robot.closest < 0.6
-    assert rig.robot.events == []
+    assert 0.3 < rig.robot.closest < 0.5
+    assert [e[1] for e in rig.robot.events] == [('arm_joint',)]
 
 
 def test_ignores_obstacles_without_avoidance(rig):
