@@ -804,10 +804,7 @@ class StretchDriver(Stretch4ROSDriver):
         battery_state.percentage = float(robot_status['power_periph']['battery_soc']) / 100.0
 
         if robot_status['power_periph']['adapter_voltage_present']:
-            if robot_status['power_periph']['charger_is_charging']:
-                battery_state.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_CHARGING
-            else:
-                battery_state.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_NOT_CHARGING
+            battery_state.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_CHARGING
         else:
             battery_state.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
 
